@@ -24,7 +24,8 @@ private func printHelp() {
                                             Start the background WKWebView daemon (default: 127.0.0.1:7846, 16 tabs, 30m idle TTL)
       service <install|uninstall|status>    Manage the macOS LaunchAgent (town.vapor.browser)
       mcp [--url <url>] [--standalone]      Run stdio MCP server (proxies to daemon or runs in-process)
-      login <profile> [--url <https://...>] Open a visible WebKit window for interactive sign-in / 2FA
+      login <profile> [url] [--message "..."]
+                                            Open a visible WebKit window for interactive sign-in / 2FA
       skill                                 Print concise agent skill instructions (SKILL.md)
       check-updates                         Show version and Sparkle automatic update feed status
       mcp-config [--agent <name>] [--binary <path>] [--url <url>] [--json]
@@ -55,7 +56,8 @@ private func printHelp() {
       screenshot <tabId> [--out <file> | --path <file>] [--annotate]
                                             Capture a PNG screenshot of a tab (optionally with @eN badges)
       close <tabId>                         Close an open tab
-      show [tabId] [--hide]                 Show or hide the native browser window
+      show [tabId] [--message "..."] [--wait] [--hide]
+                                            Show or hide the native browser window (with optional handoff footer)
 
     GLOBAL OPTIONS:
       --url <http://host:port>              Daemon URL (env: VAPOR_BROWSER_URL, default: http://127.0.0.1:7846)
@@ -244,16 +246,18 @@ private func runServe(args: [String]) -> Int32 {
 
 @MainActor
 private final class LoginWindowDelegate: NSObject, NSWindowDelegate {
+    var onClose: (() -> Void)?
+
     func windowWillClose(_ notification: Notification) {
-        NSApp.terminate(nil)
+        onClose?()
     }
 }
 
 @MainActor
 private func runLogin(args: [String]) -> Int32 {
-    let pos = positionalArgs(in: args, valueFlags: ["--url"])
+    let pos = positionalArgs(in: args, valueFlags: ["--url", "--message"])
     guard let rawProfile = pos.first else {
-        logStderr("Usage: vapor-browser login <profile> [--url https://...]")
+        logStderr("Usage: vapor-browser login <profile> [url] [--message \"...\"]")
         return 2
     }
 
@@ -281,6 +285,9 @@ private func runLogin(args: [String]) -> Int32 {
         targetURL = parsed
     }
 
+    let rawMessage = flagValue("--message", in: args)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let handoffMessage = (rawMessage?.isEmpty == false) ? rawMessage! : HandoffDefaults.loginMessage
+
     let storeId = StoreId.uuid(for: profile)
     let profileIndex = ProfileIndexStore(fileURL: ProfileIndexStore.defaultFileURL())
     try? profileIndex.record(
@@ -288,7 +295,7 @@ private func runLogin(args: [String]) -> Int32 {
         nowMs: UInt64(max(0, Date().timeIntervalSince1970 * 1000))
     )
     logStderr("Opening interactive WebKit login window for profile '\(profile)' (storeId: \(storeId.uuidString))")
-    logStderr("Close the window when sign-in is complete; cookies & session state persist automatically.")
+    logStderr("Click Done when sign-in is complete; cookies & session state persist automatically.")
 
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
@@ -298,7 +305,7 @@ private func runLogin(args: [String]) -> Int32 {
     let config = WKWebViewConfiguration()
     config.websiteDataStore = store
 
-    let rect = NSRect(x: 0, y: 0, width: 1280, height: 860)
+    let rect = NSRect(x: 0, y: 0, width: 1280, height: 860 + Int(HandoffFooterView.height))
     let window = NSWindow(
         contentRect: rect,
         styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -309,13 +316,51 @@ private func runLogin(args: [String]) -> Int32 {
     window.center()
 
     let webView = WKWebView(frame: rect, configuration: config)
-    webView.autoresizingMask = [.width, .height]
     let navDelegate = TabNavigationDelegate()
     webView.navigationDelegate = navDelegate
     webView.uiDelegate = navDelegate
-    window.contentView = webView
+
+    let footer = installHandoffContentView(
+        in: window,
+        webView: webView,
+        profile: profile,
+        initialMessage: handoffMessage,
+        initialURL: targetURL
+    )
+    navDelegate.onURLChange = { [weak footer] url in
+        footer?.updateLocation(url: url)
+    }
+
+    var resolved = false
+    let finishHandoff: @MainActor (String) -> Void = { status in
+        guard !resolved else { return }
+        resolved = true
+        let finalURL = webView.url?.absoluteString ?? targetURL.absoluteString
+        let finalTitle = webView.title ?? ""
+        let result = HandoffResult(
+            status: status,
+            tabId: "login",
+            url: finalURL,
+            title: finalTitle
+        )
+        if let jsonValue = try? JSONValue.fromEncodable(result) {
+            printPrettyJSON(jsonValue)
+        }
+        window.orderOut(nil)
+        NSApp.terminate(nil)
+    }
+
+    footer.onDone = {
+        finishHandoff("done")
+    }
+    footer.onCancel = {
+        finishHandoff("cancelled")
+    }
 
     let windowDelegate = LoginWindowDelegate()
+    windowDelegate.onClose = {
+        finishHandoff("cancelled")
+    }
     window.delegate = windowDelegate
 
     if targetURL.absoluteString != "about:blank" {
@@ -327,13 +372,13 @@ private func runLogin(args: [String]) -> Int32 {
 
     installShutdownSignals {
         DispatchQueue.main.async {
-            NSApp.terminate(nil)
+            finishHandoff("cancelled")
         }
     }
 
     app.run()
-    // Keep delegates alive across app.run().
-    _ = (windowDelegate, navDelegate)
+    // Keep delegates & footer alive across app.run().
+    _ = (windowDelegate, navDelegate, footer)
     return 0
 }
 
@@ -968,10 +1013,17 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
         return executeRPC(daemonURL: base, command: .closeTab(tabId: tabId))
 
     case "show":
-        let pos = positionalArgs(in: args, valueFlags: ["--url"])
+        let pos = positionalArgs(in: args, valueFlags: ["--url", "--message"])
         let tabId = pos.first
         let hide = hasFlag(["--hide"], in: args)
-        return executeRPC(daemonURL: base, command: .showWindow(tabId: tabId, visible: !hide))
+        let message = flagValue("--message", in: args)
+        let wait = hasFlag(["--wait"], in: args)
+        let timeout: TimeInterval = (!hide && wait) ? 3600 : 30
+        return executeRPC(
+            daemonURL: base,
+            command: .showWindow(tabId: tabId, visible: !hide, message: message, wait: wait ? true : nil),
+            timeoutSeconds: timeout
+        )
 
     default:
         logStderr("Unknown command '\(command)'. Run `vapor-browser --help` for usage.")
@@ -979,8 +1031,12 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
     }
 }
 
-private func executeRPC(daemonURL: String, command: DaemonCommand) -> Int32 {
-    switch sendDaemonRPC(daemonURL: daemonURL, command: command) {
+private func executeRPC(
+    daemonURL: String,
+    command: DaemonCommand,
+    timeoutSeconds: TimeInterval = 30
+) -> Int32 {
+    switch sendDaemonRPC(daemonURL: daemonURL, command: command, timeoutSeconds: timeoutSeconds) {
     case .failure(let error):
         logStderr("RPC failed: \(error.localizedDescription)")
         return 1

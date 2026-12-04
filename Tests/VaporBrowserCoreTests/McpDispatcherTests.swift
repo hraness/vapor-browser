@@ -11,6 +11,9 @@ actor MockBrowserEngine: BrowserEngine {
     private(set) var lastSnapshotMaxElements: Int?
     private(set) var lastScreenshotAnnotated: Bool = false
     private(set) var lastWaitTimeout: Double?
+    private(set) var lastShowMessage: String?
+    private(set) var lastShowWaited: Bool = false
+    var nextHandoffStatus: String = "done"
     var waitShouldMatch: Bool = true
 
     func seedDiagnostic(tabId: String, entry: DiagnosticEntry) {
@@ -199,6 +202,30 @@ actor MockBrowserEngine: BrowserEngine {
     func showWindow(tabId: String?, visible: Bool) async throws -> String {
         windowVisible = visible
         return visible ? "Window shown" : "Window hidden"
+    }
+
+    func showWindow(tabId: String?, visible: Bool, message: String?) async throws -> String {
+        lastShowMessage = message
+        lastShowWaited = false
+        return try await showWindow(tabId: tabId, visible: visible)
+    }
+
+    func showWindowAndWait(tabId: String?, message: String?) async throws -> HandoffResult {
+        lastShowMessage = message
+        lastShowWaited = true
+        windowVisible = false
+        let tabs = ledger.listTabs(profile: nil)
+        let tab = tabId.flatMap { id in tabs.first(where: { $0.tabId == id }) } ?? tabs.last
+        return HandoffResult(
+            status: nextHandoffStatus,
+            tabId: tab?.tabId ?? tabId ?? "",
+            url: tab?.url ?? "",
+            title: tab?.title ?? ""
+        )
+    }
+
+    func setNextHandoffStatus(_ status: String) {
+        nextHandoffStatus = status
     }
 
     func invariants() -> [String] {
@@ -599,6 +626,73 @@ final class McpDispatcherTests: XCTestCase {
         let ephDispatch = await dispatcher.dispatchDaemonCommand(decodedEph)
         XCTAssertTrue(ephDispatch.ok)
         XCTAssertTrue(ephDispatch.data?["profile"]?.stringValue?.hasPrefix("ephemeral:") == true)
+    }
+
+    func testShowWindowHandoffMessageWaitAndCodable() async throws {
+        let engine = MockBrowserEngine()
+        let dispatcher = McpDispatcher(engine: engine)
+
+        _ = await callTool(
+            dispatcher,
+            id: 1,
+            name: "browser_open",
+            arguments: ["url": .string("https://dash.cloudflare.com"), "profile": .string("work")]
+        )
+
+        // 1. Round-trip encode/decode DaemonCommand.showWindow with message & wait.
+        let showCmd = DaemonCommand.showWindow(
+            tabId: "tab_1",
+            visible: true,
+            message: "Sign in as benzguo, then click Done",
+            wait: true
+        )
+        let encoded = try JSONEncoder().encode(showCmd)
+        let decoded = try JSONDecoder().decode(DaemonCommand.self, from: encoded)
+        XCTAssertEqual(decoded, showCmd)
+
+        // 2. Backward-compatible decoding when older clients omit message & wait.
+        let legacyJSON = Data(#"{"showWindow":{"tabId":"tab_1","visible":true}}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(DaemonCommand.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy, .showWindow(tabId: "tab_1", visible: true, message: nil, wait: nil))
+
+        // 3. DaemonCommand dispatch with wait: true returns structured HandoffResult JSON.
+        let waitRes = await dispatcher.dispatchDaemonCommand(showCmd)
+        XCTAssertTrue(waitRes.ok)
+        XCTAssertEqual(waitRes.data?["status"]?.stringValue, "done")
+        XCTAssertEqual(waitRes.data?["tabId"]?.stringValue, "tab_1")
+        XCTAssertEqual(waitRes.data?["url"]?.stringValue, "https://dash.cloudflare.com")
+        XCTAssertEqual(waitRes.data?["title"]?.stringValue, "Loaded: https://dash.cloudflare.com")
+        let capturedMessage = await engine.lastShowMessage
+        let capturedWaited = await engine.lastShowWaited
+        XCTAssertEqual(capturedMessage, "Sign in as benzguo, then click Done")
+        XCTAssertTrue(capturedWaited)
+
+        // 4. MCP browser_show_window with message + wait returns structured JSON (cancelled path).
+        await engine.setNextHandoffStatus("cancelled")
+        let mcpWaitResp = await callTool(
+            dispatcher,
+            id: 2,
+            name: "browser_show_window",
+            arguments: [
+                "tabId": .string("tab_1"),
+                "message": .string("Complete 2FA for benzguo, then click Done"),
+                "wait": .bool(true),
+            ]
+        )
+        XCTAssertNil(mcpWaitResp.isError)
+        let jsonText = mcpWaitResp.content.first?.text ?? ""
+        let handoff = try JSONDecoder().decode(HandoffResult.self, from: Data(jsonText.utf8))
+        XCTAssertEqual(handoff.status, "cancelled")
+        XCTAssertEqual(handoff.tabId, "tab_1")
+        XCTAssertEqual(handoff.url, "https://dash.cloudflare.com")
+
+        // 5. Verify tools/list schema exposes message & wait on browser_show_window.
+        let listResp = await dispatcher.handle(McpRequest(id: .int(3), method: "tools/list"))
+        let tools = listResp?.result?["tools"]?.arrayValue ?? []
+        let showTool = tools.first { $0["name"]?.stringValue == "browser_show_window" }
+        let props = showTool?["inputSchema"]?["properties"]?.objectValue
+        XCTAssertNotNil(props?["message"])
+        XCTAssertNotNil(props?["wait"])
     }
 
     private func callTool(
