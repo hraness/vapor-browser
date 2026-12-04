@@ -2,121 +2,178 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Bundle version override (e.g. 0.2.0)'
+        description: 'Version override (e.g. 0.2.0; defaults to VaporBrowserVersion.current)'
         required: false
-        default: '0.2.0'
+        default: ''
 
 permissions:
   contents: write
 
 jobs:
+  plan:
+    name: Plan Release
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.gate.outputs.should_release }}
+      version: ${{ steps.gate.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version and gate
+        id: gate
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_VERSION}" ]]; then
+            VER="${INPUT_VERSION#v}"
+          else
+            VER="$(sed -nE 's/^[[:space:]]*public[[:space:]]+static[[:space:]]+let[[:space:]]+current[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Sources/VaporBrowserCore/Lifecycle.swift | head -n 1)"
+          fi
+
+          if [[ -z "${VER}" ]]; then
+            echo "::error::Failed to resolve version from Sources/VaporBrowserCore/Lifecycle.swift"
+            exit 1
+          fi
+
+          TAG="v${VER}"
+          SHOULD_RELEASE="true"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
+            EXISTING_TAG="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+            if [[ -n "${EXISTING_TAG}" ]]; then
+              echo "Tag ${TAG} already exists on origin; skipping release build."
+              SHOULD_RELEASE="false"
+            else
+              echo "Tag ${TAG} does not exist yet; triggering automatic release."
+            fi
+          fi
+
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VER}, tag=${TAG}, should_release=${SHOULD_RELEASE}"
+
   release-macos:
-    name: Build & Release macOS App Bundle
+    name: Build, Sign & Release macOS App Bundle
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true'
     runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve version
-        id: version
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          else
-            VER="${{ inputs.version || '0.2.0' }}"
-          fi
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "Resolved version: ${VER}"
-
       - name: Build release binary
         run: swift build -c release
 
       - name: Import Developer ID certificate (optional)
-        if: ${{ secrets.APPLE_DEVELOPER_ID != '' && secrets.APPLE_CERT_P12 != '' }}
+        id: signing
+        if: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 != '' && secrets.APPLE_DEVELOPER_ID_P12_PASSWORD != '' }}
         env:
-          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
-          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
         run: |
           KEYCHAIN_PATH="$RUNNER_TEMP/release-signing.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
           CERT_PATH="$RUNNER_TEMP/developer-id.p12"
 
-          printf '%s' "$APPLE_CERT_P12" | base64 --decode > "$CERT_PATH"
+          printf '%s' "$APPLE_DEVELOPER_ID_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_PATH" \
-            -P "$APPLE_CERT_PASSWORD" \
+            -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" \
             -A -t cert -f pkcs12 \
             -k "$KEYCHAIN_PATH"
           security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | { grep "Developer ID Application" || true; } | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "::warning::No Developer ID Application identity found in imported certificate; falling back to ad-hoc signing."
+          else
+            echo "Detected signing identity: $IDENTITY"
+          fi
+          echo "identity=${IDENTITY}" >> "$GITHUB_OUTPUT"
+
       - name: Assemble and sign VaporBrowser.app
         env:
-          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_CERT_P12 != '' && secrets.APPLE_DEVELOPER_ID || '' }}
+          APPLE_DEVELOPER_ID: ${{ steps.signing.outputs.identity }}
         run: |
           chmod +x scripts/bundle-app.sh
           ./scripts/bundle-app.sh \
             --binary .build/release/vapor-browser \
             --out dist \
-            --version "${{ steps.version.outputs.version }}"
+            --version "${{ needs.plan.outputs.version }}"
 
       - name: Archive VaporBrowser.app
         run: |
-          ARCHIVE="dist/VaporBrowser-${{ steps.version.outputs.version }}-macos.zip"
+          ARCHIVE="dist/VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip"
           ditto -c -k --keepParent dist/VaporBrowser.app "$ARCHIVE"
 
       - name: Notarize and staple (optional)
-        if: ${{ secrets.APPLE_DEVELOPER_ID != '' && secrets.APPLE_CERT_P12 != '' && secrets.APPLE_NOTARY_APPLE_ID != '' && secrets.APPLE_NOTARY_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+        if: ${{ steps.signing.outputs.identity != '' && secrets.APPLE_NOTARY_KEY_ID != '' && secrets.APPLE_NOTARY_ISSUER_ID != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
         env:
-          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
-          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          ARCHIVE="dist/VaporBrowser-${{ steps.version.outputs.version }}-macos.zip"
+          ARCHIVE="dist/VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip"
+          AUTH_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$APPLE_NOTARY_KEY_P8" > "$AUTH_KEY_PATH"
+          chmod 600 "$AUTH_KEY_PATH"
+
           xcrun notarytool submit "$ARCHIVE" \
-            --apple-id "$APPLE_NOTARY_APPLE_ID" \
-            --password "$APPLE_NOTARY_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
+            --key "$AUTH_KEY_PATH" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
             --wait
+
           xcrun stapler staple dist/VaporBrowser.app
           rm -f "$ARCHIVE"
           ditto -c -k --keepParent dist/VaporBrowser.app "$ARCHIVE"
 
-      - name: Clean up signing keychain
+      - name: Clean up signing keychain and notary key
         if: always()
         run: |
           KEYCHAIN_PATH="$RUNNER_TEMP/release-signing.keychain-db"
           if [[ -f "$KEYCHAIN_PATH" ]]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8"
 
       - name: Generate SHA256SUMS
         run: |
           cd dist
-          shasum -a 256 "VaporBrowser-${{ steps.version.outputs.version }}-macos.zip" > SHA256SUMS
+          shasum -a 256 "VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip" > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VaporBrowser-${{ steps.version.outputs.version }}-macos
+          name: VaporBrowser-${{ needs.plan.outputs.version }}-macos
           path: |
-            dist/VaporBrowser-${{ steps.version.outputs.version }}-macos.zip
+            dist/VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip
             dist/SHA256SUMS
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
-            dist/VaporBrowser-${{ steps.version.outputs.version }}-macos.zip
+            dist/VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip
             dist/SHA256SUMS

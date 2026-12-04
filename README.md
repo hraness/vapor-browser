@@ -49,18 +49,26 @@ Pass `--json` to emit machine-readable output, or omit `--agent` to print all ta
 
 ## Install & Quick Start
 
-### 1. Build & install from source (macOS 14+)
+### 1. Install (macOS 14+, zero Xcode required)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hraness/vapor-browser/main/scripts/install.sh | sh
+```
+
+This downloads the latest signed macOS release of `VaporBrowser.app` (`CFBundleIdentifier: town.vapor.browser`), verifies its SHA-256 checksum, installs it to `~/Applications/VaporBrowser.app`, and symlinks `~/.local/bin/vapor-browser` to its executable—preserving a stable macOS bundle identity for `WKWebsiteDataStore`, Passkeys, and AutoFill.
+
+Override locations or pin a version with `sh -s --` (`--app-dir /Applications`, `--prefix <dir>`, `--version <X.Y.Z>`), or add `--vapor-plugin` to also register `~/.config/vapor/plugins/browser/plugin.toml`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hraness/vapor-browser/main/scripts/install.sh | sh -s -- --vapor-plugin
+```
+
+**Or build & install from source** (requires Xcode / Swift 6 toolchain):
 
 ```bash
 git clone https://github.com/hraness/vapor-browser.git
 cd vapor-browser
 ./scripts/install.sh
-```
-
-This builds and bundles `~/Applications/VaporBrowser.app` (`CFBundleIdentifier: town.vapor.browser`) and symlinks `~/.local/bin/vapor-browser` to its executable, preserving a stable macOS bundle identity for `WKWebsiteDataStore`, Passkeys, and AutoFill. Override locations with `--app-dir /Applications` or `--prefix <dir>`. To also register the optional Vapor plugin manifest at `~/.config/vapor/plugins/browser/plugin.toml`:
-
-```bash
-./scripts/install.sh --vapor-plugin
 ```
 
 ### 2. Authenticate a persistent profile (human handoff)
