@@ -29,6 +29,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Verify repo hygiene & workflow pinning
+        run: bash scripts/verify-repo.sh
       - id: filter
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
