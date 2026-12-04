@@ -4,11 +4,14 @@ import Foundation
 /// Errors raised when validating or normalizing a browser profile name.
 public enum StoreIdError: Error, Equatable, LocalizedError, Sendable {
     case invalidProfile(String)
+    case reservedProfileName(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidProfile(let reason):
             return "Invalid profile name: \(reason)"
+        case .reservedProfileName(let name):
+            return "Profile name '\(name)' is reserved for ephemeral tabs; use ephemeral mode instead."
         }
     }
 }
@@ -29,13 +32,20 @@ public enum StoreId {
     /// Maximum permitted length of a normalized profile name.
     public static let maxProfileLength = 128
 
+    /// Returns `true` if `profile` lies in the reserved ephemeral namespace
+    /// (`"ephemeral"` or `"ephemeral:*"`, case-insensitive after trimming).
+    public static func isEphemeralProfile(_ profile: String) -> Bool {
+        let p = profile.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return p == "ephemeral" || p.hasPrefix("ephemeral:")
+    }
+
     /// Normalizes and validates a profile name.
     ///
     /// - Trims leading and trailing whitespace/newlines.
     /// - Defaults to `"default"` if `nil` or empty after trimming.
-    /// - Rejects path traversal (`..`), path separators (`/` or `\`),
-    ///   leading dots, control characters, whitespace inside names, or names
-    ///   longer than 128 characters.
+    /// - Rejects reserved ephemeral names (`ephemeral`, `ephemeral:*`), path traversal (`..`),
+    ///   path separators (`/` or `\`), leading dots, control characters, whitespace inside names,
+    ///   or names longer than 128 characters.
     public static func normalizeProfile(_ raw: String?) throws -> String {
         guard let raw else {
             return defaultProfile
@@ -43,6 +53,9 @@ public enum StoreId {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return defaultProfile
+        }
+        if isEphemeralProfile(trimmed) {
+            throw StoreIdError.reservedProfileName(trimmed)
         }
         if trimmed.count > maxProfileLength {
             throw StoreIdError.invalidProfile("exceeds \(maxProfileLength) characters")

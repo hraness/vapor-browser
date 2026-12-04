@@ -59,7 +59,7 @@ struct HTTPResponse: Sendable {
 final class VaporHttpServer: @unchecked Sendable {
     static let defaultHost = "127.0.0.1"
     static let defaultPort: UInt16 = 7846
-    static let version = "0.1.0"
+    static let version = VaporBrowserVersion.current
 
     let host: String
     let port: UInt16

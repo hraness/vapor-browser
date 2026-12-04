@@ -24,7 +24,16 @@ actor MockBrowserEngine: BrowserEngine {
     }
 
     func openTab(url: String, profile: String?) async throws -> BrowserTabInfo {
-        let record = try ledger.openTab(profile: profile, url: url, title: "Loaded: \(url)")
+        try await openTab(url: url, profile: profile, ephemeral: false)
+    }
+
+    func openTab(url: String, profile: String?, ephemeral: Bool) async throws -> BrowserTabInfo {
+        let record = try ledger.openTab(
+            profile: profile,
+            url: url,
+            title: "Loaded: \(url)",
+            ephemeral: ephemeral
+        )
         return BrowserTabInfo(record: record)
     }
 
@@ -208,6 +217,7 @@ final class McpDispatcherTests: XCTestCase {
         XCTAssertNotNil(initResp)
         XCTAssertNil(initResp?.error)
         XCTAssertEqual(initResp?.result?["serverInfo"]?["name"]?.stringValue, "vapor-browser")
+        XCTAssertEqual(initResp?.result?["serverInfo"]?["version"]?.stringValue, VaporBrowserVersion.current)
 
         // 2. notifications/initialized (no response)
         let notifResp = await dispatcher.handle(McpRequest(id: nil, method: "notifications/initialized"))
@@ -537,6 +547,58 @@ final class McpDispatcherTests: XCTestCase {
         let cmdLogs = await dispatcher.dispatchDaemonCommand(.logs(tabId: "tab_1", clear: false))
         XCTAssertTrue(cmdLogs.ok)
         XCTAssertEqual(cmdLogs.data?.arrayValue?.count, 0)
+    }
+
+    func testEphemeralOpenAndBackwardCompatibleDaemonCommandDecoding() async throws {
+        let engine = MockBrowserEngine()
+        let dispatcher = McpDispatcher(engine: engine)
+
+        // browser_open with ephemeral: true creates an isolated ephemeral:<tabId> tab.
+        let openEph = await callTool(
+            dispatcher,
+            id: 1,
+            name: "browser_open",
+            arguments: [
+                "url": .string("https://ephemeral.example"),
+                "ephemeral": .bool(true),
+            ]
+        )
+        XCTAssertNil(openEph.isError)
+        XCTAssertTrue(openEph.content.first?.text?.contains("profile: ephemeral:tab_1") == true)
+
+        // browser_open with both profile and ephemeral: true returns invalidParams JSON-RPC error.
+        let conflictReq = McpRequest(
+            id: .int(2),
+            method: "tools/call",
+            params: .object([
+                "name": .string("browser_open"),
+                "arguments": .object([
+                    "url": .string("https://example.com"),
+                    "profile": .string("work"),
+                    "ephemeral": .bool(true),
+                ]),
+            ])
+        )
+        let conflictResp = await dispatcher.handle(conflictReq)
+        XCTAssertEqual(conflictResp?.error?.code, McpError.invalidParams)
+
+        // Backward-compatible decoding: older clients omit the "ephemeral" key.
+        let legacyJSON = Data(#"{"openTab":{"url":"https://legacy.example","profile":"work"}}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(DaemonCommand.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy, .openTab(url: "https://legacy.example", profile: "work", ephemeral: nil))
+
+        let legacyDispatch = await dispatcher.dispatchDaemonCommand(decodedLegacy)
+        XCTAssertTrue(legacyDispatch.ok)
+        XCTAssertEqual(legacyDispatch.data?["profile"]?.stringValue, "work")
+
+        // New clients can pass "ephemeral": true.
+        let ephJSON = Data(#"{"openTab":{"url":"https://new.example","ephemeral":true}}"#.utf8)
+        let decodedEph = try JSONDecoder().decode(DaemonCommand.self, from: ephJSON)
+        XCTAssertEqual(decodedEph, .openTab(url: "https://new.example", profile: nil, ephemeral: true))
+
+        let ephDispatch = await dispatcher.dispatchDaemonCommand(decodedEph)
+        XCTAssertTrue(ephDispatch.ok)
+        XCTAssertTrue(ephDispatch.data?["profile"]?.stringValue?.hasPrefix("ephemeral:") == true)
     }
 
     private func callTool(

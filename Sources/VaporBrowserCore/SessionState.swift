@@ -137,24 +137,44 @@ public struct BrowserSessionLedger: Sendable, Equatable {
     /// Append-only trace of state transitions matching `specs/BrowserSession.tla`.
     public private(set) var trace: [TraceEvent] = []
 
+    /// Whether state transitions are appended to `trace`.
+    /// Set to `false` in long-running daemons to prevent unbounded memory growth.
+    public let recordTrace: Bool
+
     private var nextTabNumber: UInt64 = 1
     private var nextEventSeq: UInt64 = 1
 
-    public init() {}
+    public init(recordTrace: Bool = true) {
+        self.recordTrace = recordTrace
+    }
 
-    /// Opens a new tab bound permanently to `profile`.
+    /// Opens a new tab bound permanently to `profile` (or an isolated `"ephemeral:<tabId>"`
+    /// identity when `ephemeral == true`).
     @discardableResult
     public mutating func openTab(
-        profile rawProfile: String? = nil,
+        profile rawProfile: String?,
         url: String = "about:blank",
         title: String = "",
-        tabId explicitTabId: String? = nil
+        tabId explicitTabId: String? = nil,
+        ephemeral: Bool = false
     ) throws -> TabRecord {
-        let profile: String
-        do {
-            profile = try StoreId.normalizeProfile(rawProfile)
-        } catch let err as StoreIdError {
-            throw SessionError.invalidProfile(err.localizedDescription)
+        if ephemeral {
+            if let rawProfile, !rawProfile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw SessionError.invalidProfile(
+                    "Cannot specify both 'profile' ('\(rawProfile)') and 'ephemeral: true'; they are mutually exclusive."
+                )
+            }
+        }
+
+        let preValidatedProfile: String?
+        if ephemeral {
+            preValidatedProfile = nil
+        } else {
+            do {
+                preValidatedProfile = try StoreId.normalizeProfile(rawProfile)
+            } catch let err as StoreIdError {
+                throw SessionError.invalidProfile(err.localizedDescription)
+            }
         }
 
         let tabId: String
@@ -172,6 +192,8 @@ public struct BrowserSessionLedger: Sendable, Equatable {
             nextTabNumber += 1
             tabId = candidate
         }
+
+        let profile = preValidatedProfile ?? "ephemeral:\(tabId)"
 
         let record = TabRecord(
             tabId: tabId,
@@ -193,6 +215,16 @@ public struct BrowserSessionLedger: Sendable, Equatable {
             url: url
         )
         return record
+    }
+
+    /// Convenience overload matching `(url:profile:ephemeral:)` parameter order.
+    @discardableResult
+    public mutating func openTab(
+        url: String,
+        profile: String? = nil,
+        ephemeral: Bool = false
+    ) throws -> TabRecord {
+        try openTab(profile: profile, url: url, title: "", tabId: nil, ephemeral: ephemeral)
     }
 
     /// Navigates an open tab to `url`, strictly incrementing `tab.epoch` and invalidating
@@ -345,7 +377,16 @@ public struct BrowserSessionLedger: Sendable, Equatable {
 
     /// Returns currently open tabs (optionally filtered by profile), sorted deterministically by `tabId`.
     public func listTabs(profile rawProfile: String? = nil) -> [TabRecord] {
-        let filterProfile = rawProfile.flatMap { try? StoreId.normalizeProfile($0) }
+        let filterProfile: String?
+        if let rawProfile {
+            if StoreId.isEphemeralProfile(rawProfile) {
+                filterProfile = rawProfile.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                filterProfile = try? StoreId.normalizeProfile(rawProfile)
+            }
+        } else {
+            filterProfile = nil
+        }
         return openTabs.values
             .filter { filterProfile == nil || $0.profile == filterProfile }
             .sorted { $0.tabId < $1.tabId }
@@ -445,10 +486,14 @@ public struct BrowserSessionLedger: Sendable, Equatable {
         }
         if let expectedProfile {
             let normalizedExpected: String
-            do {
-                normalizedExpected = try StoreId.normalizeProfile(expectedProfile)
-            } catch let err as StoreIdError {
-                throw SessionError.invalidProfile(err.localizedDescription)
+            if StoreId.isEphemeralProfile(expectedProfile) {
+                normalizedExpected = expectedProfile.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                do {
+                    normalizedExpected = try StoreId.normalizeProfile(expectedProfile)
+                } catch let err as StoreIdError {
+                    throw SessionError.invalidProfile(err.localizedDescription)
+                }
             }
             if record.profile != normalizedExpected {
                 throw SessionError.profileMismatch(
@@ -472,6 +517,7 @@ public struct BrowserSessionLedger: Sendable, Equatable {
         url: String? = nil,
         reason: String? = nil
     ) {
+        guard recordTrace else { return }
         let event = TraceEvent(
             seq: nextEventSeq,
             kind: kind,

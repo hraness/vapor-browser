@@ -57,7 +57,7 @@ cd vapor-browser
 ./scripts/install.sh
 ```
 
-This builds the release binary and installs it to `~/.local/bin/vapor-browser` (override with `--prefix <dir>` or `INSTALL_DIR`). To also register the optional Vapor plugin manifest at `~/.config/vapor/plugins/browser/plugin.toml`:
+This builds and bundles `~/Applications/VaporBrowser.app` (`CFBundleIdentifier: town.vapor.browser`) and symlinks `~/.local/bin/vapor-browser` to its executable, preserving a stable macOS bundle identity for `WKWebsiteDataStore`, Passkeys, and AutoFill. Override locations with `--app-dir /Applications` or `--prefix <dir>`. To also register the optional Vapor plugin manifest at `~/.config/vapor/plugins/browser/plugin.toml`:
 
 ```bash
 ./scripts/install.sh --vapor-plugin
@@ -73,10 +73,18 @@ Sign in inside the native macOS WebKit window (SSO, passkeys, 2FA, CAPTCHA), the
 
 ### 3. Start the shared browser daemon (auto-starts locally)
 
-Local CLI commands automatically start the daemon on `127.0.0.1:7846` if it isn't already running. To start it explicitly (e.g., for remote access or a custom bind address):
+Local CLI commands automatically start the daemon on `127.0.0.1:7846` if it isn't already running. To keep it running in the background across logins via macOS `LaunchAgent`:
 
 ```bash
-vapor-browser serve
+vapor-browser service install    # install & start LaunchAgent
+vapor-browser service status     # inspect service & daemon health
+vapor-browser service uninstall  # stop & remove LaunchAgent
+```
+
+Or run it explicitly (with optional LRU tab cap, idle tab reaper, and automatic macOS memory-pressure eviction):
+
+```bash
+vapor-browser serve --max-tabs 16 --idle-ttl 30m
 ```
 
 By default the daemon listens on `127.0.0.1:7846` and serves:
@@ -115,7 +123,7 @@ Run `vapor-browser serve` on your Mac, then reach it from another Mac, a Linux d
 | CLI Subcommand | MCP Tool | Description | Key Flags / Parameters |
 | --- | --- | --- | --- |
 | `tabs` | `browser_tabs` | List open browser tabs, optionally filtered by profile. | `--profile <name>` |
-| `open` | `browser_open` | Open a new tab bound to an isolated persistent WebKit profile. | `[url]`, `--profile <name>` |
+| `open` | `browser_open` | Open a new tab bound to an isolated persistent profile or an ephemeral clean-room store. | `[url]`, `--profile <name>`, `--ephemeral` |
 | `navigate` | `browser_navigate` | Navigate an existing tab; increments snapshot epoch and invalidates old refs. | `<tabId> <url>` |
 | `wait` | `browser_wait` | Wait for a CSS selector or visible text before snapshotting. | `<tabId>`, `--selector`, `--text`, `--timeout` |
 | `snapshot` | `browser_snapshot` | Capture a compact interactive element tree (`@e1`, `@e2`, …) and current epoch. | `<tabId>`, `--selector`, `--max-elements`, `--out`, `--json` |
@@ -129,7 +137,7 @@ Run `vapor-browser serve` on your Mac, then reach it from another Mac, a Linux d
 | `close` | `browser_close` | Close an open tab and release its resources. | `<tabId>` |
 | `show` | `browser_show_window` | Show or hide the native WebKit window for human sign-in or visual inspection. | `[tabId]`, `--hide` |
 
-Additional CLI utilities: `health`, `profiles`, `login <profile> [--url <url>]`, `skill`, and `mcp-config`.
+Additional CLI utilities: `health`, `profiles`, `login <profile> [--url <url>]`, `service install|uninstall|status`, `serve [--listen <host:port>] [--max-tabs N] [--idle-ttl <dur>]`, `skill`, and `mcp-config`.
 
 ## Formal Verification
 

@@ -281,7 +281,7 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
         ),
         McpToolDefinition(
             name: "browser_open",
-            description: "Open a new browser tab bound to an isolated persistent WebKit profile.",
+            description: "Open a new browser tab bound to an isolated persistent WebKit profile or a disposable ephemeral store.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -291,7 +291,11 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
                     ]),
                     "profile": .object([
                         "type": .string("string"),
-                        "description": .string("Profile name for cookie/storage isolation (defaults to 'default')."),
+                        "description": .string("Profile name for cookie/storage isolation (defaults to 'default'). Mutually exclusive with ephemeral: true."),
+                    ]),
+                    "ephemeral": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true, open the tab with a disposable non-persistent WebKit store (mutually exclusive with profile)."),
                     ]),
                 ]),
                 "additionalProperties": .bool(false),
@@ -580,7 +584,7 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
 public enum DaemonCommand: Codable, Equatable, Sendable {
     case health
     case listTabs(profile: String?)
-    case openTab(url: String, profile: String?)
+    case openTab(url: String, profile: String?, ephemeral: Bool? = nil)
     case navigate(tabId: String, url: String)
     case snapshot(tabId: String, selector: String? = nil, maxElements: Int? = nil)
     case click(tabId: String, ref: String, epoch: UInt64)
@@ -704,6 +708,7 @@ public enum BrowserEngineError: Error, LocalizedError, Equatable, Sendable {
 public protocol BrowserEngine: Sendable {
     func listTabs(profile: String?) async throws -> [BrowserTabInfo]
     func openTab(url: String, profile: String?) async throws -> BrowserTabInfo
+    func openTab(url: String, profile: String?, ephemeral: Bool) async throws -> BrowserTabInfo
     func navigate(tabId: String, url: String) async throws -> BrowserTabInfo
     func snapshot(tabId: String) async throws -> PageSnapshot
     func snapshot(tabId: String, selector: String?, maxElements: Int?) async throws -> PageSnapshot
@@ -723,6 +728,10 @@ public protocol BrowserEngine: Sendable {
 }
 
 public extension BrowserEngine {
+    func openTab(url: String, profile: String?, ephemeral: Bool) async throws -> BrowserTabInfo {
+        try await openTab(url: url, profile: profile)
+    }
+
     func snapshot(tabId: String, selector: String?, maxElements: Int?) async throws -> PageSnapshot {
         try await snapshot(tabId: tabId)
     }
@@ -768,7 +777,7 @@ public struct McpDispatcher: Sendable {
     public init(
         engine: any BrowserEngine,
         serverName: String = "vapor-browser",
-        serverVersion: String = "0.1.0",
+        serverVersion: String = VaporBrowserVersion.current,
         protocolVersion: String = "2024-11-05"
     ) {
         self.engine = engine
@@ -868,8 +877,15 @@ public struct McpDispatcher: Sendable {
             case .listTabs(let profile):
                 let tabs = try await engine.listTabs(profile: profile)
                 return .success(try JSONValue.fromEncodable(tabs))
-            case .openTab(let url, let profile):
-                let tab = try await engine.openTab(url: url, profile: profile)
+            case .openTab(let url, let profile, let ephemeral):
+                let isEphemeral = ephemeral ?? false
+                if isEphemeral,
+                   let profile,
+                   !profile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    return .failure("Cannot specify both 'profile' and 'ephemeral: true'; they are mutually exclusive.")
+                }
+                let tab = try await engine.openTab(url: url, profile: profile, ephemeral: isEphemeral)
                 return .success(try JSONValue.fromEncodable(tab))
             case .navigate(let tabId, let url):
                 let tab = try await engine.navigate(tabId: tabId, url: url)
@@ -969,7 +985,25 @@ public struct McpDispatcher: Sendable {
         case "browser_open":
             let url = args["url"]?.stringValue ?? "about:blank"
             let profile = args["profile"]?.stringValue
-            let tab = try await engine.openTab(url: url, profile: profile)
+            let ephemeral: Bool
+            if let rawEphemeral = args["ephemeral"] {
+                guard let b = rawEphemeral.boolValue else {
+                    throw ToolParamError.missingOrInvalid("ephemeral", expected: "boolean")
+                }
+                ephemeral = b
+            } else {
+                ephemeral = false
+            }
+            if ephemeral,
+               let profile,
+               !profile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                throw ToolParamError.missingOrInvalid(
+                    "profile/ephemeral",
+                    expected: "either 'profile' or 'ephemeral: true', not both"
+                )
+            }
+            let tab = try await engine.openTab(url: url, profile: profile, ephemeral: ephemeral)
             return .text("Opened \(tab.tabId) (profile: \(tab.profile), epoch: \(tab.epoch)) -> \(tab.url)")
 
         case "browser_navigate":
