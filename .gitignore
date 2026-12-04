@@ -1,0 +1,20 @@
+# Swift Package Manager
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+
+# macOS
+.DS_Store
+
+# Python / TLA+
+__pycache__/
+*.pyc
+states/
+*.old
+
+# Editors
+*.swp
+*.swo
+*~

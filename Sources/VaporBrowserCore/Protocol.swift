@@ -1,0 +1,866 @@
+import Foundation
+
+// MARK: - Sendable JSON Value
+
+/// A strongly-typed, Swift 6 `Sendable` representation of arbitrary JSON values.
+public enum JSONValue: Equatable, Hashable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public var stringValue: String? {
+        if case .string(let s) = self { return s }
+        return nil
+    }
+
+    public var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    public var intValue: Int64? {
+        switch self {
+        case .int(let i): return i
+        case .double(let d) where d.rounded() == d: return Int64(d)
+        default: return nil
+        }
+    }
+
+    public var uint64Value: UInt64? {
+        guard let i = intValue, i >= 0 else { return nil }
+        return UInt64(i)
+    }
+
+    public var objectValue: [String: JSONValue]? {
+        if case .object(let o) = self { return o }
+        return nil
+    }
+
+    public var arrayValue: [JSONValue]? {
+        if case .array(let a) = self { return a }
+        return nil
+    }
+
+    public subscript(key: String) -> JSONValue? {
+        if case .object(let dict) = self {
+            return dict[key]
+        }
+        return nil
+    }
+
+    /// Encodes any `Encodable` value into a `JSONValue`.
+    public static func fromEncodable<T: Encodable>(_ value: T) throws -> JSONValue {
+        let data = try JSONEncoder().encode(value)
+        return try JSONDecoder().decode(JSONValue.self, from: data)
+    }
+}
+
+extension JSONValue: Codable {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let a = try? container.decode([JSONValue].self) {
+            self = .array(a)
+        } else if let o = try? container.decode([String: JSONValue].self) {
+            self = .object(o)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsupported JSON value"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let b):
+            try container.encode(b)
+        case .int(let i):
+            try container.encode(i)
+        case .double(let d):
+            try container.encode(d)
+        case .string(let s):
+            try container.encode(s)
+        case .array(let a):
+            try container.encode(a)
+        case .object(let o):
+            try container.encode(o)
+        }
+    }
+}
+
+// MARK: - MCP JSON-RPC 2.0 Wire Types
+
+/// JSON-RPC 2.0 request/response identifier (string or integer).
+public enum JSONRPCId: Equatable, Hashable, Sendable, Codable {
+    case int(Int64)
+    case string(String)
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let i = try? container.decode(Int64.self) {
+            self = .int(i)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else {
+            throw DecodingError.typeMismatch(
+                JSONRPCId.self,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "JSON-RPC id must be an integer or string"
+                )
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .int(let i):
+            try container.encode(i)
+        case .string(let s):
+            try container.encode(s)
+        }
+    }
+}
+
+public struct McpRequest: Codable, Equatable, Sendable {
+    public let jsonrpc: String
+    public let id: JSONRPCId?
+    public let method: String
+    public let params: JSONValue?
+
+    public init(
+        jsonrpc: String = "2.0",
+        id: JSONRPCId? = nil,
+        method: String,
+        params: JSONValue? = nil
+    ) {
+        self.jsonrpc = jsonrpc
+        self.id = id
+        self.method = method
+        self.params = params
+    }
+}
+
+public struct McpError: Codable, Equatable, Sendable {
+    public static let parseError = -32700
+    public static let invalidRequest = -32600
+    public static let methodNotFound = -32601
+    public static let invalidParams = -32602
+    public static let internalError = -32603
+
+    public let code: Int
+    public let message: String
+    public let data: JSONValue?
+
+    public init(code: Int, message: String, data: JSONValue? = nil) {
+        self.code = code
+        self.message = message
+        self.data = data
+    }
+}
+
+public struct McpResponse: Codable, Equatable, Sendable {
+    public let jsonrpc: String
+    public let id: JSONRPCId?
+    public let result: JSONValue?
+    public let error: McpError?
+
+    public init(
+        jsonrpc: String = "2.0",
+        id: JSONRPCId?,
+        result: JSONValue? = nil,
+        error: McpError? = nil
+    ) {
+        self.jsonrpc = jsonrpc
+        self.id = id
+        self.result = result
+        self.error = error
+    }
+
+    public static func success(id: JSONRPCId?, result: JSONValue) -> McpResponse {
+        McpResponse(id: id, result: result, error: nil)
+    }
+
+    public static func failure(id: JSONRPCId?, error: McpError) -> McpResponse {
+        McpResponse(id: id, result: nil, error: error)
+    }
+}
+
+public struct McpToolDefinition: Codable, Equatable, Sendable {
+    public let name: String
+    public let description: String
+    public let inputSchema: JSONValue
+
+    public init(name: String, description: String, inputSchema: JSONValue) {
+        self.name = name
+        self.description = description
+        self.inputSchema = inputSchema
+    }
+}
+
+public struct McpContentBlock: Codable, Equatable, Sendable {
+    public let type: String
+    public let text: String?
+    public let data: String?
+    public let mimeType: String?
+
+    public init(type: String, text: String? = nil, data: String? = nil, mimeType: String? = nil) {
+        self.type = type
+        self.text = text
+        self.data = data
+        self.mimeType = mimeType
+    }
+
+    public static func text(_ text: String) -> McpContentBlock {
+        McpContentBlock(type: "text", text: text)
+    }
+
+    public static func image(base64Data: String, mimeType: String = "image/png") -> McpContentBlock {
+        McpContentBlock(type: "image", data: base64Data, mimeType: mimeType)
+    }
+}
+
+public struct McpCallToolResult: Codable, Equatable, Sendable {
+    public let content: [McpContentBlock]
+    public let isError: Bool?
+
+    public init(content: [McpContentBlock], isError: Bool? = nil) {
+        self.content = content
+        self.isError = isError
+    }
+
+    public static func text(_ text: String, isError: Bool = false) -> McpCallToolResult {
+        McpCallToolResult(content: [.text(text)], isError: isError ? true : nil)
+    }
+}
+
+// MARK: - Canonical MCP Tool Catalog
+
+/// Returns the 10 canonical agent-friendly MCP tools exposed by `vapor-browser`.
+public func mcpToolDefinitions() -> [McpToolDefinition] {
+    [
+        McpToolDefinition(
+            name: "browser_tabs",
+            description: "List open browser tabs, optionally filtered by profile.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "profile": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional profile name filter (e.g. 'default', 'work', 'claude:hraness')."),
+                    ]),
+                ]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_open",
+            description: "Open a new browser tab bound to an isolated persistent WebKit profile.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "url": .object([
+                        "type": .string("string"),
+                        "description": .string("Initial URL to load (defaults to 'about:blank')."),
+                    ]),
+                    "profile": .object([
+                        "type": .string("string"),
+                        "description": .string("Profile name for cookie/storage isolation (defaults to 'default')."),
+                    ]),
+                ]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_navigate",
+            description: "Navigate an existing tab to a new URL. Increments the tab snapshot epoch and invalidates prior refs.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier returned by browser_open or browser_tabs."),
+                    ]),
+                    "url": .object([
+                        "type": .string("string"),
+                        "description": .string("Destination URL to load."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId"), .string("url")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_snapshot",
+            description: "Capture a compact, token-efficient interactive element tree (@e1, @e2, ...) and monotonic snapshot epoch for a tab.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_click",
+            description: "Click an element ref (e.g. '@e1') captured at a specific snapshot epoch. Fails closed if the epoch is stale.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                    "ref": .object([
+                        "type": .string("string"),
+                        "description": .string("Element reference from the latest browser_snapshot, e.g. '@e1'."),
+                    ]),
+                    "epoch": .object([
+                        "type": .string("integer"),
+                        "description": .string("Snapshot epoch from browser_snapshot to guard against stale DOM actions."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId"), .string("ref"), .string("epoch")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_type",
+            description: "Type text into an input/textbox ref captured at a specific snapshot epoch, optionally submitting.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                    "ref": .object([
+                        "type": .string("string"),
+                        "description": .string("Element reference from the latest browser_snapshot, e.g. '@e2'."),
+                    ]),
+                    "text": .object([
+                        "type": .string("string"),
+                        "description": .string("Text value to type into the element."),
+                    ]),
+                    "epoch": .object([
+                        "type": .string("integer"),
+                        "description": .string("Snapshot epoch from browser_snapshot."),
+                    ]),
+                    "submit": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Whether to press Enter / submit the enclosing form after typing (default false)."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId"), .string("ref"), .string("text"), .string("epoch")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_eval",
+            description: "Evaluate a JavaScript expression inside the target tab and return its JSON-serializable result.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                    "expression": .object([
+                        "type": .string("string"),
+                        "description": .string("JavaScript expression or IIFE to evaluate."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId"), .string("expression")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_screenshot",
+            description: "Capture a PNG screenshot of the target tab, optionally saving to a file path.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                    "path": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional local file path to write the PNG screenshot."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_close",
+            description: "Close an open browser tab and release its resources.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier to close."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_show_window",
+            description: "Show or hide the interactive WebKit browser window (e.g. for human sign-in or visual inspection).",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional tab identifier to focus when showing the window."),
+                    ]),
+                    "visible": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Whether the window should be shown (true) or hidden (false). Defaults to true."),
+                    ]),
+                ]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+    ]
+}
+
+// MARK: - Daemon HTTP / RPC Protocol Types
+
+/// Typed command sent between CLI / stdio MCP bridge and the local `vapor-browser` daemon.
+public enum DaemonCommand: Codable, Equatable, Sendable {
+    case health
+    case listTabs(profile: String?)
+    case openTab(url: String, profile: String?)
+    case navigate(tabId: String, url: String)
+    case snapshot(tabId: String)
+    case click(tabId: String, ref: String, epoch: UInt64)
+    case type(tabId: String, ref: String, text: String, epoch: UInt64, submit: Bool)
+    case eval(tabId: String, expression: String)
+    case screenshot(tabId: String, path: String?)
+    case closeTab(tabId: String)
+    case showWindow(tabId: String?, visible: Bool)
+}
+
+/// Typed response returned by the local `vapor-browser` daemon.
+public struct DaemonResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let data: JSONValue?
+    public let error: String?
+
+    public init(ok: Bool, data: JSONValue? = nil, error: String? = nil) {
+        self.ok = ok
+        self.data = data
+        self.error = error
+    }
+
+    public static func success(_ data: JSONValue) -> DaemonResult {
+        DaemonResult(ok: true, data: data, error: nil)
+    }
+
+    public static func failure(_ message: String) -> DaemonResult {
+        DaemonResult(ok: false, data: nil, error: message)
+    }
+}
+
+// MARK: - BrowserEngine Protocol & Result Types
+
+public struct BrowserTabInfo: Codable, Equatable, Sendable {
+    public let tabId: String
+    public let profile: String
+    public let url: String
+    public let title: String
+    public let epoch: UInt64
+
+    public init(tabId: String, profile: String, url: String, title: String, epoch: UInt64) {
+        self.tabId = tabId
+        self.profile = profile
+        self.url = url
+        self.title = title
+        self.epoch = epoch
+    }
+
+    public init(record: TabRecord) {
+        self.tabId = record.tabId
+        self.profile = record.profile
+        self.url = record.url
+        self.title = record.title
+        self.epoch = record.epoch
+    }
+}
+
+public struct BrowserActionResult: Codable, Equatable, Sendable {
+    public let tabId: String
+    public let ref: String
+    public let epoch: UInt64
+    public let message: String
+
+    public init(tabId: String, ref: String, epoch: UInt64, message: String) {
+        self.tabId = tabId
+        self.ref = ref
+        self.epoch = epoch
+        self.message = message
+    }
+}
+
+public struct BrowserEvalResult: Codable, Equatable, Sendable {
+    public let tabId: String
+    public let value: JSONValue
+
+    public init(tabId: String, value: JSONValue) {
+        self.tabId = tabId
+        self.value = value
+    }
+}
+
+public struct BrowserScreenshotResult: Codable, Equatable, Sendable {
+    public let tabId: String
+    public let mimeType: String
+    public let base64Data: String
+    public let savedPath: String?
+
+    public init(
+        tabId: String,
+        mimeType: String = "image/png",
+        base64Data: String,
+        savedPath: String? = nil
+    ) {
+        self.tabId = tabId
+        self.mimeType = mimeType
+        self.base64Data = base64Data
+        self.savedPath = savedPath
+    }
+}
+
+/// Async backend abstraction for `vapor-browser`.
+/// Enables full MCP & daemon testing against an in-memory mock engine without GUI windows.
+public protocol BrowserEngine: Sendable {
+    func listTabs(profile: String?) async throws -> [BrowserTabInfo]
+    func openTab(url: String, profile: String?) async throws -> BrowserTabInfo
+    func navigate(tabId: String, url: String) async throws -> BrowserTabInfo
+    func snapshot(tabId: String) async throws -> PageSnapshot
+    func click(tabId: String, ref: String, epoch: UInt64) async throws -> BrowserActionResult
+    func type(tabId: String, ref: String, text: String, epoch: UInt64, submit: Bool) async throws -> BrowserActionResult
+    func eval(tabId: String, expression: String) async throws -> BrowserEvalResult
+    func screenshot(tabId: String, path: String?) async throws -> BrowserScreenshotResult
+    func closeTab(tabId: String) async throws -> BrowserTabInfo
+    func showWindow(tabId: String?, visible: Bool) async throws -> String
+}
+
+// MARK: - MCP JSON-RPC 2.0 Dispatcher
+
+/// Pure MCP JSON-RPC 2.0 & Daemon command dispatcher backed by any `BrowserEngine`.
+public struct McpDispatcher: Sendable {
+    public let engine: any BrowserEngine
+    public let serverName: String
+    public let serverVersion: String
+    public let protocolVersion: String
+
+    public init(
+        engine: any BrowserEngine,
+        serverName: String = "vapor-browser",
+        serverVersion: String = "0.1.0",
+        protocolVersion: String = "2024-11-05"
+    ) {
+        self.engine = engine
+        self.serverName = serverName
+        self.serverVersion = serverVersion
+        self.protocolVersion = protocolVersion
+    }
+
+    /// Handles a single JSON-RPC 2.0 request. Returns `nil` for notifications (no response required).
+    public func handle(_ request: McpRequest) async -> McpResponse? {
+        guard request.jsonrpc == "2.0" else {
+            return .failure(
+                id: request.id,
+                error: McpError(code: McpError.invalidRequest, message: "Unsupported jsonrpc version '\(request.jsonrpc)'")
+            )
+        }
+
+        switch request.method {
+        case "initialize":
+            let result: JSONValue = .object([
+                "protocolVersion": .string(protocolVersion),
+                "capabilities": .object([
+                    "tools": .object([:]),
+                ]),
+                "serverInfo": .object([
+                    "name": .string(serverName),
+                    "version": .string(serverVersion),
+                ]),
+            ])
+            return .success(id: request.id, result: result)
+
+        case "notifications/initialized", "notifications/cancelled":
+            // Notifications have no response.
+            return nil
+
+        case "ping":
+            return .success(id: request.id, result: .object([:]))
+
+        case "tools/list":
+            do {
+                let encodedTools = try JSONValue.fromEncodable(mcpToolDefinitions())
+                return .success(id: request.id, result: .object(["tools": encodedTools]))
+            } catch {
+                return .failure(
+                    id: request.id,
+                    error: McpError(code: McpError.internalError, message: error.localizedDescription)
+                )
+            }
+
+        case "tools/call":
+            return await handleToolCall(id: request.id, params: request.params)
+
+        default:
+            if request.id == nil {
+                // Unknown notification — ignore per JSON-RPC 2.0.
+                return nil
+            }
+            return .failure(
+                id: request.id,
+                error: McpError(code: McpError.methodNotFound, message: "Method not found: \(request.method)")
+            )
+        }
+    }
+
+    /// Decodes a raw JSON-RPC 2.0 UTF-8 payload, dispatches it, and encodes the response (if any).
+    public func handleJSON(_ data: Data) async -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+
+        let request: McpRequest
+        do {
+            request = try JSONDecoder().decode(McpRequest.self, from: data)
+        } catch {
+            let errResponse = McpResponse.failure(
+                id: nil,
+                error: McpError(code: McpError.parseError, message: "Invalid JSON-RPC payload: \(error.localizedDescription)")
+            )
+            return try? encoder.encode(errResponse)
+        }
+
+        guard let response = await handle(request) else {
+            return nil
+        }
+        return try? encoder.encode(response)
+    }
+
+    /// Dispatches a typed `DaemonCommand` directly against the configured `BrowserEngine`.
+    public func dispatchDaemonCommand(_ command: DaemonCommand) async -> DaemonResult {
+        do {
+            switch command {
+            case .health:
+                return .success(.object([
+                    "status": .string("ok"),
+                    "server": .string(serverName),
+                    "version": .string(serverVersion),
+                ]))
+            case .listTabs(let profile):
+                let tabs = try await engine.listTabs(profile: profile)
+                return .success(try JSONValue.fromEncodable(tabs))
+            case .openTab(let url, let profile):
+                let tab = try await engine.openTab(url: url, profile: profile)
+                return .success(try JSONValue.fromEncodable(tab))
+            case .navigate(let tabId, let url):
+                let tab = try await engine.navigate(tabId: tabId, url: url)
+                return .success(try JSONValue.fromEncodable(tab))
+            case .snapshot(let tabId):
+                let snap = try await engine.snapshot(tabId: tabId)
+                return .success(try JSONValue.fromEncodable(snap))
+            case .click(let tabId, let ref, let epoch):
+                let res = try await engine.click(tabId: tabId, ref: ref, epoch: epoch)
+                return .success(try JSONValue.fromEncodable(res))
+            case .type(let tabId, let ref, let text, let epoch, let submit):
+                let res = try await engine.type(tabId: tabId, ref: ref, text: text, epoch: epoch, submit: submit)
+                return .success(try JSONValue.fromEncodable(res))
+            case .eval(let tabId, let expression):
+                let res = try await engine.eval(tabId: tabId, expression: expression)
+                return .success(try JSONValue.fromEncodable(res))
+            case .screenshot(let tabId, let path):
+                let res = try await engine.screenshot(tabId: tabId, path: path)
+                return .success(try JSONValue.fromEncodable(res))
+            case .closeTab(let tabId):
+                let tab = try await engine.closeTab(tabId: tabId)
+                return .success(try JSONValue.fromEncodable(tab))
+            case .showWindow(let tabId, let visible):
+                let msg = try await engine.showWindow(tabId: tabId, visible: visible)
+                return .success(.object(["message": .string(msg)]))
+            }
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Tool Dispatch
+
+    private func handleToolCall(id: JSONRPCId?, params: JSONValue?) async -> McpResponse {
+        guard let name = params?["name"]?.stringValue else {
+            return .failure(
+                id: id,
+                error: McpError(code: McpError.invalidParams, message: "Missing required parameter 'name'")
+            )
+        }
+        let args = params?["arguments"]?.objectValue ?? [:]
+
+        let toolResult: McpCallToolResult
+        do {
+            toolResult = try await executeTool(name: name, args: args)
+        } catch let paramError as ToolParamError {
+            return .failure(
+                id: id,
+                error: McpError(code: McpError.invalidParams, message: paramError.localizedDescription)
+            )
+        } catch {
+            toolResult = .text(error.localizedDescription, isError: true)
+        }
+
+        do {
+            let encoded = try JSONValue.fromEncodable(toolResult)
+            return .success(id: id, result: encoded)
+        } catch {
+            return .failure(
+                id: id,
+                error: McpError(code: McpError.internalError, message: error.localizedDescription)
+            )
+        }
+    }
+
+    private func executeTool(name: String, args: [String: JSONValue]) async throws -> McpCallToolResult {
+        switch name {
+        case "browser_tabs":
+            let profile = args["profile"]?.stringValue
+            let tabs = try await engine.listTabs(profile: profile)
+            if tabs.isEmpty {
+                return .text("No open tabs.")
+            }
+            let lines = tabs.map { tab in
+                "[\(tab.tabId) | profile: \(tab.profile) | epoch: \(tab.epoch)] \(tab.title.isEmpty ? "(untitled)" : tab.title) — \(tab.url)"
+            }
+            return .text(lines.joined(separator: "\n"))
+
+        case "browser_open":
+            let url = args["url"]?.stringValue ?? "about:blank"
+            let profile = args["profile"]?.stringValue
+            let tab = try await engine.openTab(url: url, profile: profile)
+            return .text("Opened \(tab.tabId) (profile: \(tab.profile), epoch: \(tab.epoch)) -> \(tab.url)")
+
+        case "browser_navigate":
+            let tabId = try requireString(args, "tabId")
+            let url = try requireString(args, "url")
+            let tab = try await engine.navigate(tabId: tabId, url: url)
+            return .text("Navigated \(tab.tabId) to \(tab.url) (epoch: \(tab.epoch))")
+
+        case "browser_snapshot":
+            let tabId = try requireString(args, "tabId")
+            let snap = try await engine.snapshot(tabId: tabId)
+            return .text(formatCompactTree(snap))
+
+        case "browser_click":
+            let tabId = try requireString(args, "tabId")
+            let ref = try requireString(args, "ref")
+            let epoch = try requireUInt64(args, "epoch")
+            let res = try await engine.click(tabId: tabId, ref: ref, epoch: epoch)
+            return .text(res.message)
+
+        case "browser_type":
+            let tabId = try requireString(args, "tabId")
+            let ref = try requireString(args, "ref")
+            let text = try requireString(args, "text")
+            let epoch = try requireUInt64(args, "epoch")
+            let submit = args["submit"]?.boolValue ?? false
+            let res = try await engine.type(tabId: tabId, ref: ref, text: text, epoch: epoch, submit: submit)
+            return .text(res.message)
+
+        case "browser_eval":
+            let tabId = try requireString(args, "tabId")
+            let expression = try requireString(args, "expression")
+            let res = try await engine.eval(tabId: tabId, expression: expression)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let jsonData = try encoder.encode(res.value)
+            let jsonText = String(decoding: jsonData, as: UTF8.self)
+            return .text(jsonText)
+
+        case "browser_screenshot":
+            let tabId = try requireString(args, "tabId")
+            let path = args["path"]?.stringValue
+            let res = try await engine.screenshot(tabId: tabId, path: path)
+            var blocks: [McpContentBlock] = [
+                .image(base64Data: res.base64Data, mimeType: res.mimeType),
+            ]
+            if let savedPath = res.savedPath {
+                blocks.append(.text("Saved screenshot to \(savedPath)"))
+            }
+            return McpCallToolResult(content: blocks)
+
+        case "browser_close":
+            let tabId = try requireString(args, "tabId")
+            let tab = try await engine.closeTab(tabId: tabId)
+            return .text("Closed \(tab.tabId) (profile: \(tab.profile))")
+
+        case "browser_show_window":
+            let tabId = args["tabId"]?.stringValue
+            let visible = args["visible"]?.boolValue ?? true
+            let msg = try await engine.showWindow(tabId: tabId, visible: visible)
+            return .text(msg)
+
+        default:
+            throw ToolParamError.unknownTool(name)
+        }
+    }
+
+    private func requireString(_ args: [String: JSONValue], _ key: String) throws -> String {
+        guard let val = args[key]?.stringValue, !val.isEmpty else {
+            throw ToolParamError.missingOrInvalid(key, expected: "non-empty string")
+        }
+        return val
+    }
+
+    private func requireUInt64(_ args: [String: JSONValue], _ key: String) throws -> UInt64 {
+        guard let val = args[key]?.uint64Value else {
+            throw ToolParamError.missingOrInvalid(key, expected: "non-negative integer")
+        }
+        return val
+    }
+}
+
+private enum ToolParamError: Error, LocalizedError {
+    case missingOrInvalid(String, expected: String)
+    case unknownTool(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingOrInvalid(let key, let expected):
+            return "Missing or invalid argument '\(key)' (expected \(expected))"
+        case .unknownTool(let name):
+            return "Unknown tool '\(name)'"
+        }
+    }
+}
