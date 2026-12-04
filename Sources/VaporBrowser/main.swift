@@ -20,23 +20,33 @@ private func printHelp() {
       serve [--listen host:port]            Start the background WKWebView daemon (default: 127.0.0.1:7846)
       mcp [--url <url>] [--standalone]      Run stdio MCP server (proxies to daemon or runs in-process)
       login <profile> [--url <https://...>] Open a visible WebKit window for interactive sign-in / 2FA
+      skill                                 Print concise agent skill instructions (SKILL.md)
       mcp-config [--agent <name>] [--binary <path>] [--url <url>] [--json]
                                             Print ready-to-paste MCP config for coding agents
                                             Agents: claude, codex, antigravity, opencode, cursor,
                                                     windsurf, zed, goose, generic, all
 
-    BROWSER CLI COMMANDS (talk to running daemon via --url or VAPOR_BROWSER_URL):
+    BROWSER CLI COMMANDS (talk to running daemon via --url or VAPOR_BROWSER_URL; auto-starts local daemon):
       health                                Check daemon health
       profiles                              List known profiles and WKWebsiteDataStore UUIDs
       tabs [--profile <name>]               List open tabs
       open [url] [--profile <name>]         Open a new tab (default: about:blank, profile: default)
       navigate <tabId> <url>                Navigate an open tab (increments snapshot epoch)
-      snapshot <tabId> [--json]             Capture compact interactive element tree (@e1, @e2, ...)
-      click <tabId> <ref> --epoch <N>       Click an element ref at snapshot epoch N
+      snapshot <tabId> [--selector <css>] [--max-elements <N>] [--out <file>] [--json]
+                                            Capture compact interactive element tree (@e1, @e2, ...)
+      click <tabId> (<ref> --epoch <N> | --xy <x> <y>)
+                                            Click an element ref at snapshot epoch N or viewport coords
       type <tabId> <ref> <text> --epoch <N> [--submit]
                                             Type text into an element ref at snapshot epoch N
+      press <tabId> <key>                   Dispatch a keyboard key press (e.g. Enter, Escape, Tab)
+      wait <tabId> [--selector <css>] [--text <str>] [--timeout <secs>]
+                                            Wait until a selector and/or text appears (default timeout: 10s)
+      back <tabId>                          Navigate backward in tab history
+      reload <tabId>                        Reload the current page
+      logs <tabId> [--clear]                Read passive diagnostic logs (console/page/network/dialog)
       eval <tabId> <expression>             Evaluate JavaScript inside a tab
-      screenshot <tabId> [--path <file>]    Capture a PNG screenshot of a tab
+      screenshot <tabId> [--out <file> | --path <file>] [--annotate]
+                                            Capture a PNG screenshot of a tab (optionally with @eN badges)
       close <tabId>                         Close an open tab
       show [tabId] [--hide]                 Show or hide the native browser window
 
@@ -319,12 +329,122 @@ private func runMcpConfig(args: [String]) -> Int32 {
     return 0
 }
 
+// MARK: - Local Daemon Auto-Start
+
+/// Returns true iff `daemonURL` points to the local loopback default daemon
+/// (`http://127.0.0.1:7846` or `http://localhost:7846`, with optional trailing `/` or `/mcp`).
+func isLocalDefaultDaemonURL(_ daemonURL: String) -> Bool {
+    var trimmed = daemonURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    while trimmed.hasSuffix("/") {
+        trimmed.removeLast()
+    }
+    if trimmed.hasSuffix("/mcp") {
+        trimmed = String(trimmed.dropLast(4))
+    }
+    guard let url = URL(string: trimmed),
+          url.scheme?.lowercased() == "http",
+          let host = url.host?.lowercased(),
+          host == "127.0.0.1" || host == "localhost"
+    else {
+        return false
+    }
+    let port = url.port ?? 80
+    return port == Int(VaporHttpServer.defaultPort)
+}
+
+private func isDaemonHealthy(baseURL: String, timeoutSeconds: TimeInterval = 0.3) -> Bool {
+    let base = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+    guard let url = URL(string: "\(base)/health") else { return false }
+
+    var request = URLRequest(url: url)
+    request.httpMethod = "GET"
+    request.timeoutInterval = timeoutSeconds
+
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = timeoutSeconds
+    config.timeoutIntervalForResource = timeoutSeconds + 0.1
+    let session = URLSession(configuration: config)
+
+    let semaphore = DispatchSemaphore(value: 0)
+    final class BoolBox: @unchecked Sendable {
+        var ok = false
+    }
+    let box = BoolBox()
+
+    let task = session.dataTask(with: request) { _, response, error in
+        if error == nil, let http = response as? HTTPURLResponse, http.statusCode == 200 {
+            box.ok = true
+        }
+        semaphore.signal()
+    }
+    task.resume()
+    _ = semaphore.wait(timeout: .now() + timeoutSeconds + 0.2)
+    session.invalidateAndCancel()
+    return box.ok
+}
+
+private func resolveCurrentExecutableURL() -> URL {
+    if let path = Bundle.main.executablePath, !path.isEmpty {
+        return URL(fileURLWithPath: path)
+    }
+    let arg0 = ProcessInfo.processInfo.arguments.first ?? CommandLine.arguments[0]
+    if arg0.hasPrefix("/") {
+        return URL(fileURLWithPath: arg0)
+    }
+    return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent(arg0)
+        .standardizedFileURL
+}
+
+/// Ensures the local `vapor-browser serve` daemon is running when `daemonURL` points to
+/// local loopback (`127.0.0.1:7846` or `localhost:7846`). Never spawns for remote URLs.
+func ensureLocalDaemonRunning(daemonURL: String) {
+    var base = daemonURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    while base.hasSuffix("/") {
+        base.removeLast()
+    }
+    if base.hasSuffix("/mcp") {
+        base = String(base.dropLast(4))
+    }
+
+    guard isLocalDefaultDaemonURL(base) else {
+        return
+    }
+
+    if isDaemonHealthy(baseURL: base, timeoutSeconds: 0.3) {
+        return
+    }
+
+    let process = Process()
+    process.executableURL = resolveCurrentExecutableURL()
+    process.arguments = ["serve", "--listen", "\(VaporHttpServer.defaultHost):\(VaporHttpServer.defaultPort)"]
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+
+    do {
+        try process.run()
+    } catch {
+        logStderr("Failed to auto-start local daemon: \(error.localizedDescription)")
+        return
+    }
+
+    // Poll /health every 100ms up to 2.5s.
+    for _ in 0..<25 {
+        Thread.sleep(forTimeInterval: 0.1)
+        if isDaemonHealthy(baseURL: base, timeoutSeconds: 0.3) {
+            return
+        }
+    }
+}
+
 // MARK: - Daemon HTTP Client for Direct CLI Commands
 
 private func sendHTTPRequest(
     urlString: String,
     method: String,
-    body: Data? = nil
+    body: Data? = nil,
+    timeoutSeconds: TimeInterval = 30
 ) -> Result<(Int, Data), Error> {
     guard let url = URL(string: urlString) else {
         return .failure(NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL: \(urlString)"]))
@@ -332,6 +452,7 @@ private func sendHTTPRequest(
 
     var request = URLRequest(url: url)
     request.httpMethod = method
+    request.timeoutInterval = timeoutSeconds
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     if let body {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -339,8 +460,8 @@ private func sendHTTPRequest(
     }
 
     let config = URLSessionConfiguration.ephemeral
-    config.timeoutIntervalForRequest = 30
-    config.timeoutIntervalForResource = 60
+    config.timeoutIntervalForRequest = timeoutSeconds
+    config.timeoutIntervalForResource = max(60, timeoutSeconds + 15)
     let session = URLSession(configuration: config)
 
     let semaphore = DispatchSemaphore(value: 0)
@@ -362,11 +483,18 @@ private func sendHTTPRequest(
     }
     task.resume()
     semaphore.wait()
+    session.invalidateAndCancel()
     return box.result
 }
 
-private func sendDaemonRPC(daemonURL: String, command: DaemonCommand) -> Result<DaemonResult, Error> {
+private func sendDaemonRPC(
+    daemonURL: String,
+    command: DaemonCommand,
+    timeoutSeconds: TimeInterval = 30
+) -> Result<DaemonResult, Error> {
     let base = daemonURL.hasSuffix("/") ? String(daemonURL.dropLast()) : daemonURL
+    ensureLocalDaemonRunning(daemonURL: base)
+
     let endpoint = "\(base)/rpc"
     let payload: Data
     do {
@@ -375,7 +503,7 @@ private func sendDaemonRPC(daemonURL: String, command: DaemonCommand) -> Result<
         return .failure(error)
     }
 
-    switch sendHTTPRequest(urlString: endpoint, method: "POST", body: payload) {
+    switch sendHTTPRequest(urlString: endpoint, method: "POST", body: payload, timeoutSeconds: timeoutSeconds) {
     case .failure(let error):
         return .failure(error)
     case .success((_, let data)):
@@ -401,6 +529,61 @@ private func printPrettyJSON(_ value: JSONValue) {
     }
 }
 
+private func parseXYCoordinates(in args: [String]) -> (x: Double, y: Double, filteredArgs: [String])? {
+    for i in 0..<args.count {
+        let arg = args[i]
+        if arg.hasPrefix("--xy=") {
+            let val = String(arg.dropFirst(5))
+            let parts = val.split(separator: ",", maxSplits: 1)
+            guard parts.count == 2,
+                  let x = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let y = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+                  x.isFinite, y.isFinite
+            else {
+                return nil
+            }
+            var filtered = args
+            filtered.remove(at: i)
+            return (x, y, filtered)
+        }
+        if arg == "--xy" {
+            guard i + 1 < args.count else { return nil }
+            let next = args[i + 1]
+            if next.contains(",") {
+                let parts = next.split(separator: ",", maxSplits: 1)
+                guard parts.count == 2,
+                      let x = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+                      let y = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+                      x.isFinite, y.isFinite
+                else {
+                    return nil
+                }
+                var filtered = args
+                filtered.removeSubrange(i...(i + 1))
+                return (x, y, filtered)
+            }
+            guard i + 2 < args.count,
+                  let x = Double(next),
+                  let y = Double(args[i + 2]),
+                  x.isFinite, y.isFinite
+            else {
+                return nil
+            }
+            var filtered = args
+            filtered.removeSubrange(i...(i + 2))
+            return (x, y, filtered)
+        }
+    }
+    return nil
+}
+
+private func writeFileAtomically(_ data: Data, toPath path: String) throws {
+    let fileURL = URL(fileURLWithPath: path)
+    let parentDir = fileURL.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+    try data.write(to: fileURL, options: .atomic)
+}
+
 private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
     let daemonURL = flagValue("--url", in: args) ?? defaultDaemonURL
     let base = daemonURL.hasSuffix("/") ? String(daemonURL.dropLast()) : daemonURL
@@ -417,6 +600,7 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
         }
 
     case "profiles":
+        ensureLocalDaemonRunning(daemonURL: base)
         switch sendHTTPRequest(urlString: "\(base)/profiles", method: "GET") {
         case .failure(let error):
             logStderr("Daemon unreachable at \(base): \(error.localizedDescription)")
@@ -451,13 +635,29 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
         return executeRPC(daemonURL: base, command: .navigate(tabId: pos[0], url: pos[1]))
 
     case "snapshot":
-        let pos = positionalArgs(in: args, valueFlags: ["--url"])
+        let pos = positionalArgs(in: args, valueFlags: ["--url", "--selector", "--max-elements", "--out"])
         guard let tabId = pos.first else {
-            logStderr("Usage: vapor-browser snapshot <tabId> [--json]")
+            logStderr("Usage: vapor-browser snapshot <tabId> [--selector <css>] [--max-elements <N>] [--out <file>] [--json]")
             return 2
         }
+        let selector = flagValue("--selector", in: args)
+        let maxElements: Int?
+        if let rawMax = flagValue("--max-elements", in: args) {
+            guard let parsed = Int(rawMax), parsed >= 1 else {
+                logStderr("Invalid --max-elements value '\(rawMax)' (expected positive integer).")
+                return 2
+            }
+            maxElements = parsed
+        } else {
+            maxElements = nil
+        }
+        let outPath = flagValue("--out", in: args)
         let wantJSON = hasFlag(["--json"], in: args)
-        switch sendDaemonRPC(daemonURL: base, command: .snapshot(tabId: tabId)) {
+
+        switch sendDaemonRPC(
+            daemonURL: base,
+            command: .snapshot(tabId: tabId, selector: selector, maxElements: maxElements)
+        ) {
         case .failure(let error):
             logStderr("RPC failed: \(error.localizedDescription)")
             return 1
@@ -466,13 +666,55 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
                 logStderr("Error: \(result.error ?? "Unknown error")")
                 return 1
             }
+
+            let decodedSnap: PageSnapshot? = {
+                guard let encoded = try? JSONEncoder().encode(data) else { return nil }
+                return try? JSONDecoder().decode(PageSnapshot.self, from: encoded)
+            }()
+
+            if let outPath, !outPath.isEmpty {
+                let outputText: String
+                if wantJSON {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    outputText = (try? encoder.encode(data)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+                } else if let snap = decodedSnap {
+                    outputText = formatCompactTree(snap)
+                } else {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    outputText = (try? encoder.encode(data)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+                }
+
+                do {
+                    try writeFileAtomically(Data(outputText.utf8), toPath: outPath)
+                } catch {
+                    logStderr("Failed to write snapshot to '\(outPath)': \(error.localizedDescription)")
+                    return 1
+                }
+
+                print("Saved snapshot to \(outPath)")
+                if let snap = decodedSnap {
+                    let title = snap.title.isEmpty ? "(untitled)" : snap.title
+                    let countInfo: String
+                    if let total = snap.totalElementCount, total > snap.elements.count {
+                        countInfo = "\(snap.elements.count)/\(total) elements"
+                    } else {
+                        countInfo = "\(snap.elements.count) elements"
+                    }
+                    print("[\(snap.tabId) | profile: \(snap.profile) | epoch: \(snap.epoch)] \(title) — \(snap.url) (\(countInfo))")
+                    if let diag = snap.diagnosticSummary, !diag.isEmpty {
+                        print(diag)
+                    }
+                }
+                return 0
+            }
+
             if wantJSON {
                 printPrettyJSON(data)
                 return 0
             }
-            if let encoded = try? JSONEncoder().encode(data),
-               let snap = try? JSONDecoder().decode(PageSnapshot.self, from: encoded)
-            {
+            if let snap = decodedSnap {
                 print(formatCompactTree(snap))
             } else {
                 printPrettyJSON(data)
@@ -481,10 +723,24 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
         }
 
     case "click":
+        let hasXY = args.contains { $0 == "--xy" || $0.hasPrefix("--xy=") }
+        if hasXY {
+            guard let xy = parseXYCoordinates(in: args) else {
+                logStderr("Usage: vapor-browser click <tabId> (<ref> --epoch <N> | --xy <x> <y>)")
+                return 2
+            }
+            let pos = positionalArgs(in: xy.filteredArgs, valueFlags: ["--url", "--epoch"])
+            guard let tabId = pos.first else {
+                logStderr("Usage: vapor-browser click <tabId> (<ref> --epoch <N> | --xy <x> <y>)")
+                return 2
+            }
+            return executeRPC(daemonURL: base, command: .clickXY(tabId: tabId, x: xy.x, y: xy.y))
+        }
+
         let pos = positionalArgs(in: args, valueFlags: ["--url", "--epoch"])
         let epochStr = flagValue("--epoch", in: args) ?? (pos.count >= 3 ? pos[2] : nil)
         guard pos.count >= 2, let epochStr, let epoch = UInt64(epochStr) else {
-            logStderr("Usage: vapor-browser click <tabId> <ref> --epoch <N>")
+            logStderr("Usage: vapor-browser click <tabId> (<ref> --epoch <N> | --xy <x> <y>)")
             return 2
         }
         return executeRPC(daemonURL: base, command: .click(tabId: pos[0], ref: pos[1], epoch: epoch))
@@ -502,6 +758,85 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
             command: .type(tabId: pos[0], ref: pos[1], text: pos[2], epoch: epoch, submit: submit)
         )
 
+    case "press":
+        let pos = positionalArgs(in: args, valueFlags: ["--url"])
+        guard pos.count >= 2 else {
+            logStderr("Usage: vapor-browser press <tabId> <key>")
+            return 2
+        }
+        return executeRPC(daemonURL: base, command: .press(tabId: pos[0], key: pos[1]))
+
+    case "wait":
+        let pos = positionalArgs(in: args, valueFlags: ["--url", "--selector", "--text", "--timeout"])
+        guard let tabId = pos.first else {
+            logStderr("Usage: vapor-browser wait <tabId> [--selector <css>] [--text <str>] [--timeout <secs>]")
+            return 2
+        }
+        let selector = flagValue("--selector", in: args)
+        let text = flagValue("--text", in: args)
+        guard (selector != nil && !(selector?.isEmpty ?? true)) || (text != nil && !(text?.isEmpty ?? true)) else {
+            logStderr("Usage: vapor-browser wait <tabId> [--selector <css>] [--text <str>] [--timeout <secs>] (at least one of --selector or --text is required)")
+            return 2
+        }
+        let timeoutSecs: Double
+        if let rawTimeout = flagValue("--timeout", in: args) {
+            guard let parsed = Double(rawTimeout), parsed.isFinite, parsed > 0 else {
+                logStderr("Invalid --timeout value '\(rawTimeout)' (expected positive number of seconds).")
+                return 2
+            }
+            timeoutSecs = parsed
+        } else {
+            timeoutSecs = 10.0
+        }
+
+        let httpTimeout = max(30.0, min(timeoutSecs, 120.0) + 10.0)
+        switch sendDaemonRPC(
+            daemonURL: base,
+            command: .wait(tabId: tabId, selector: selector, text: text, timeoutSecs: timeoutSecs),
+            timeoutSeconds: httpTimeout
+        ) {
+        case .failure(let error):
+            logStderr("RPC failed: \(error.localizedDescription)")
+            return 1
+        case .success(let result):
+            guard result.ok else {
+                logStderr("Error: \(result.error ?? "Unknown error")")
+                return 1
+            }
+            if let data = result.data {
+                printPrettyJSON(data)
+                if data["matched"]?.boolValue == false {
+                    return 1
+                }
+            }
+            return 0
+        }
+
+    case "back":
+        let pos = positionalArgs(in: args, valueFlags: ["--url"])
+        guard let tabId = pos.first else {
+            logStderr("Usage: vapor-browser back <tabId>")
+            return 2
+        }
+        return executeRPC(daemonURL: base, command: .back(tabId: tabId))
+
+    case "reload":
+        let pos = positionalArgs(in: args, valueFlags: ["--url"])
+        guard let tabId = pos.first else {
+            logStderr("Usage: vapor-browser reload <tabId>")
+            return 2
+        }
+        return executeRPC(daemonURL: base, command: .reload(tabId: tabId))
+
+    case "logs":
+        let pos = positionalArgs(in: args, valueFlags: ["--url"])
+        guard let tabId = pos.first else {
+            logStderr("Usage: vapor-browser logs <tabId> [--clear]")
+            return 2
+        }
+        let clear = hasFlag(["--clear"], in: args)
+        return executeRPC(daemonURL: base, command: .logs(tabId: tabId, clear: clear))
+
     case "eval":
         let pos = positionalArgs(in: args, valueFlags: ["--url"])
         guard pos.count >= 2 else {
@@ -512,13 +847,55 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
         return executeRPC(daemonURL: base, command: .eval(tabId: pos[0], expression: expression))
 
     case "screenshot":
-        let pos = positionalArgs(in: args, valueFlags: ["--url", "--path"])
+        let pos = positionalArgs(in: args, valueFlags: ["--url", "--path", "--out"])
         guard let tabId = pos.first else {
-            logStderr("Usage: vapor-browser screenshot <tabId> [--path <file.png>]")
+            logStderr("Usage: vapor-browser screenshot <tabId> [--out <file.png> | --path <file.png>] [--annotate]")
             return 2
         }
-        let path = flagValue("--path", in: args)
-        return executeRPC(daemonURL: base, command: .screenshot(tabId: tabId, path: path))
+        let outPath = flagValue("--out", in: args) ?? flagValue("--path", in: args)
+        let annotate = hasFlag(["--annotate"], in: args)
+
+        if let outPath, !outPath.isEmpty {
+            switch sendDaemonRPC(
+                daemonURL: base,
+                command: .screenshot(tabId: tabId, path: nil, annotate: annotate)
+            ) {
+            case .failure(let error):
+                logStderr("RPC failed: \(error.localizedDescription)")
+                return 1
+            case .success(let result):
+                guard result.ok, let data = result.data else {
+                    logStderr("Error: \(result.error ?? "Unknown error")")
+                    return 1
+                }
+                guard let encoded = try? JSONEncoder().encode(data),
+                      let shot = try? JSONDecoder().decode(BrowserScreenshotResult.self, from: encoded),
+                      let pngData = Data(base64Encoded: shot.base64Data)
+                else {
+                    logStderr("Error: Failed to decode PNG screenshot data from daemon.")
+                    return 1
+                }
+                do {
+                    try writeFileAtomically(pngData, toPath: outPath)
+                } catch {
+                    logStderr("Failed to write screenshot to '\(outPath)': \(error.localizedDescription)")
+                    return 1
+                }
+                let summary: [String: JSONValue] = [
+                    "tabId": .string(shot.tabId),
+                    "path": .string(outPath),
+                    "bytes": .int(Int64(pngData.count)),
+                ]
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                if let summaryData = try? encoder.encode(summary) {
+                    print(String(decoding: summaryData, as: UTF8.self))
+                }
+                return 0
+            }
+        }
+
+        return executeRPC(daemonURL: base, command: .screenshot(tabId: tabId, path: nil, annotate: annotate))
 
     case "close":
         let pos = positionalArgs(in: args, valueFlags: ["--url"])
@@ -598,6 +975,10 @@ case "mcp":
 
 case "mcp-config":
     exit(runMcpConfig(args: subArgs))
+
+case "skill":
+    print(VaporSkillDocument.markdown)
+    exit(0)
 
 case "help":
     printHelp()

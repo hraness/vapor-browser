@@ -94,5 +94,78 @@ final class SnapshotTests: XCTestCase {
         XCTAssertTrue(snapshotExtractionJS.contains("[role=\"menuitem\"]"))
         XCTAssertTrue(snapshotExtractionJS.contains("[contenteditable=\"true\"]"))
         XCTAssertTrue(snapshotExtractionJS.contains("JSON.stringify"))
+        XCTAssertTrue(snapshotExtractionJS.contains("totalElementCount"))
+    }
+
+    func testScopedSnapshotExtractionJSAndEscaping() {
+        let selector = "main[data-pane=\"login's\"]"
+        let js = snapshotExtractionJS(selector: selector, maxElements: 42)
+        XCTAssertTrue(js.contains("const scopeSelector = \(jsStringLiteral(selector));"))
+        XCTAssertTrue(js.contains("const maxElements = 42;"))
+        XCTAssertTrue(js.contains("document.querySelector(scopeSelector)"))
+        XCTAssertTrue(js.contains("totalElementCount"))
+    }
+
+    func testFormatCompactTreeTruncationFooterAndDiagnosticSummary() {
+        let snapshot = PageSnapshot(
+            tabId: "tab_2",
+            profile: "default",
+            url: "https://example.com/big",
+            title: "Big Page",
+            epoch: 5,
+            elements: [
+                SnapshotElement(ref: "@e1", role: "button", name: "Submit", selector: "#submit", tag: "button"),
+            ],
+            textPreview: "Lots of items",
+            totalElementCount: 25,
+            diagnosticSummary: "! 2 console errors · 1 failed request"
+        )
+
+        let tree = formatCompactTree(snapshot)
+        let lines = tree.components(separatedBy: "\n")
+
+        XCTAssertEqual(lines[0], "[tab_2 | profile: default | epoch: 5] Big Page — https://example.com/big")
+        XCTAssertEqual(lines[1], "@e1 [button] \"Submit\"")
+        XCTAssertEqual(lines[2], "... 24 more elements (use --selector or --max-elements)")
+        XCTAssertEqual(lines[3], "")
+        XCTAssertEqual(lines[4], "Text preview: Lots of items")
+        XCTAssertEqual(lines[5], "! 2 console errors · 1 failed request")
+    }
+
+    func testClickXYJSAndPressKeyJSAndWaitConditionJS() {
+        let xyJS = clickXYJS(x: 123.5, y: 456.25)
+        XCTAssertTrue(xyJS.contains("const x = 123.5;"))
+        XCTAssertTrue(xyJS.contains("const y = 456.25;"))
+        XCTAssertTrue(xyJS.contains("document.elementFromPoint(x, y)"))
+        XCTAssertTrue(xyJS.contains("mousedown"))
+        XCTAssertTrue(xyJS.contains("click"))
+
+        let keyJS = pressKeyJS(key: "Escape\" + alert(1)")
+        XCTAssertTrue(keyJS.contains("const key = \(jsStringLiteral("Escape\" + alert(1)"));"))
+        XCTAssertTrue(keyJS.contains("keydown"))
+        XCTAssertTrue(keyJS.contains("keyup"))
+        XCTAssertTrue(keyJS.contains("dialog[open]"))
+
+        let waitJS = waitConditionJS(selector: ".ready[data-x='1']", text: "Welcome \"user\"")
+        XCTAssertTrue(waitJS.contains("const sel = \(jsStringLiteral(".ready[data-x='1']"));"))
+        XCTAssertTrue(waitJS.contains("const txt = \(jsStringLiteral("Welcome \"user\""));"))
+        XCTAssertTrue(waitJS.contains("document.querySelector(sel)"))
+        XCTAssertTrue(waitJS.contains("bodyText.includes(txt)"))
+
+        let waitOnlyText = waitConditionJS(selector: nil, text: "Done")
+        XCTAssertTrue(waitOnlyText.contains("const sel = null;"))
+        XCTAssertTrue(waitOnlyText.contains("const txt = \"Done\";"))
+    }
+
+    func testAnnotateOverlayJSAndSkillDocument() {
+        XCTAssertTrue(annotateOverlayJS.contains("__vapor_annotate_overlay__"))
+        XCTAssertTrue(annotateOverlayJS.contains("pointer-events:none"))
+        XCTAssertTrue(annotateOverlayJS.contains("#e85d2a"))
+        XCTAssertTrue(annotateOverlayJS.contains("[data-vapor-ref]"))
+        XCTAssertTrue(removeAnnotateOverlayJS.contains("__vapor_annotate_overlay__"))
+
+        XCTAssertTrue(VaporSkillDocument.markdown.contains("vapor-browser"))
+        XCTAssertTrue(VaporSkillDocument.markdown.contains("snapshot"))
+        XCTAssertTrue(VaporSkillDocument.markdown.contains("logs"))
     }
 }

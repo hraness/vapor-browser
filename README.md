@@ -28,6 +28,9 @@ Standalone, agent-agnostic macOS `WKWebView` browser daemon and MCP server that 
 
 ## Supported Agents
 
+> **CLI-First for Terminal Agents (`vapor-browser skill`)**
+> Terminal coding agents with shell access (Claude Code, Codex, OpenCode, Antigravity) can drive `vapor-browser` directly via the CLI + [`skills/vapor-browser/SKILL.md`](skills/vapor-browser/SKILL.md) (4×–10× fewer tokens, zero MCP tool-schema tax, and automatic local daemon startup on `127.0.0.1:7846`). Run `vapor-browser skill` to print or install the skill. GUI editors and remote clients use MCP via stdio (`vapor-browser mcp`) or Streamable HTTP (`POST /mcp`).
+
 Generate a ready-to-paste MCP configuration for any supported client in one command with `vapor-browser mcp-config --agent <name>`:
 
 | Agent | Transport | Default Config Target | One-Command Config |
@@ -68,7 +71,9 @@ vapor-browser login work --url https://github.com
 
 Sign in inside the native macOS WebKit window (SSO, passkeys, 2FA, CAPTCHA), then close the window. Cookies and storage persist under the `work` `WKWebsiteDataStore` container (deterministic UUIDv5 namespace shared with [`vapor-plugin-claude-reset`](https://github.com/hraness/vapor-plugin-claude-reset) for `claude:<id>` profiles).
 
-### 3. Start the shared browser daemon
+### 3. Start the shared browser daemon (auto-starts locally)
+
+Local CLI commands automatically start the daemon on `127.0.0.1:7846` if it isn't already running. To start it explicitly (e.g., for remote access or a custom bind address):
 
 ```bash
 vapor-browser serve
@@ -85,10 +90,11 @@ Override the bind address with `vapor-browser serve --listen <host:port>` (or `V
 ### 4. Connect your coding agents
 
 ```bash
-vapor-browser mcp-config
+vapor-browser skill       # CLI-first skill for terminal coding agents
+vapor-browser mcp-config  # MCP config for GUI / remote clients
 ```
 
-Local agents run `vapor-browser mcp` (stdio proxy to the running daemon; pass `--standalone` to run in-process without a shared daemon).
+Local MCP clients run `vapor-browser mcp` (stdio proxy to the running daemon; pass `--standalone` to run in-process without a shared daemon).
 
 ### 5. Connect remotely from any machine (`rex forward` or Tailscale)
 
@@ -102,24 +108,28 @@ Run `vapor-browser serve` on your Mac, then reach it from another Mac, a Linux d
 - **Over Tailscale:**
   Bind the daemon to your Mac's Tailscale IP (`vapor-browser serve --listen <tailscale-ip>:7846`) and point remote MCP clients on any Tailscale-connected Mac, Linux devbox, or cloud VM at `http://<tailscale-ip>:7846/mcp`.
 
-## MCP Tools
+## CLI & MCP Tools
 
-`vapor-browser` exposes 10 canonical MCP tools across both stdio (`vapor-browser mcp`) and Streamable HTTP (`POST /mcp`):
+`vapor-browser` exposes canonical browser operations as direct CLI subcommands and across both stdio (`vapor-browser mcp`) and Streamable HTTP (`POST /mcp`):
 
-| Tool | Description | Key Parameters |
-| --- | --- | --- |
-| `browser_tabs` | List open browser tabs, optionally filtered by profile. | `profile?` |
-| `browser_open` | Open a new tab bound to an isolated persistent WebKit profile. | `url?`, `profile?` |
-| `browser_navigate` | Navigate an existing tab; increments snapshot epoch and invalidates old refs. | `tabId`, `url` |
-| `browser_snapshot` | Capture a compact interactive element tree (`@e1`, `@e2`, …) and current epoch. | `tabId` |
-| `browser_click` | Click a ref at a specific snapshot epoch; fails closed if the epoch is stale. | `tabId`, `ref`, `epoch` |
-| `browser_type` | Type text into an input/textbox ref at a specific epoch, optionally submitting. | `tabId`, `ref`, `text`, `epoch`, `submit?` |
-| `browser_eval` | Evaluate a JavaScript expression inside a tab and return its JSON result. | `tabId`, `expression` |
-| `browser_screenshot` | Capture a PNG screenshot of a tab, optionally writing it to a file path. | `tabId`, `path?` |
-| `browser_close` | Close an open tab and release its resources. | `tabId` |
-| `browser_show_window` | Show or hide the native WebKit window for human sign-in or visual inspection. | `tabId?`, `visible?` |
+| CLI Subcommand | MCP Tool | Description | Key Flags / Parameters |
+| --- | --- | --- | --- |
+| `tabs` | `browser_tabs` | List open browser tabs, optionally filtered by profile. | `--profile <name>` |
+| `open` | `browser_open` | Open a new tab bound to an isolated persistent WebKit profile. | `[url]`, `--profile <name>` |
+| `navigate` | `browser_navigate` | Navigate an existing tab; increments snapshot epoch and invalidates old refs. | `<tabId> <url>` |
+| `wait` | `browser_wait` | Wait for a CSS selector or visible text before snapshotting. | `<tabId>`, `--selector`, `--text`, `--timeout` |
+| `snapshot` | `browser_snapshot` | Capture a compact interactive element tree (`@e1`, `@e2`, …) and current epoch. | `<tabId>`, `--selector`, `--max-elements`, `--out`, `--json` |
+| `click` | `browser_click` | Click a ref at a snapshot epoch (fails closed if stale), or click viewport coordinates. | `<tabId> <@eN> --epoch <N>` or `--xy <x> <y>` |
+| `type` | `browser_type` | Type text into an input/textbox ref at a specific epoch, optionally submitting. | `<tabId> <@eN> <text> --epoch <N>`, `--submit` |
+| `press` | `browser_press` | Dispatch a keyboard key press (e.g., `Enter`, `Escape`, `Tab`). | `<tabId> <key>` |
+| `back` / `reload` | `browser_back` / `browser_reload` | Navigate back in history or reload the current page. | `<tabId>` |
+| `logs` | `browser_logs` | Read captured console warnings/errors and page/network failures. | `<tabId>`, `--clear` |
+| `eval` | `browser_eval` | Evaluate a JavaScript expression inside a tab and return its JSON result. | `<tabId> <expression>` |
+| `screenshot` | `browser_screenshot` | Capture a PNG screenshot, optionally annotated with `@eN` overlays. | `<tabId>`, `--annotate`, `--out <file>` |
+| `close` | `browser_close` | Close an open tab and release its resources. | `<tabId>` |
+| `show` | `browser_show_window` | Show or hide the native WebKit window for human sign-in or visual inspection. | `[tabId]`, `--hide` |
 
-Every tool also has a matching direct CLI subcommand (`tabs`, `open`, `navigate`, `snapshot`, `click`, `type`, `eval`, `screenshot`, `close`, `show`, plus `health` and `profiles`).
+Additional CLI utilities: `health`, `profiles`, `login <profile> [--url <url>]`, `skill`, and `mcp-config`.
 
 ## Formal Verification
 
