@@ -3,29 +3,38 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://vapor.town/brand/vapor-mark-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="https://vapor.town/brand/vapor-mark-light.svg" />
-      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="64" height="64" />
+      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="80" height="80" />
     </picture>
   </a>
 </p>
 
 <h1 align="center">vapor-browser</h1>
 
-Standalone, agent-agnostic macOS `WKWebView` browser daemon and MCP server that lets all of your coding agents share persistent, isolated browser profiles across tools, sessions, and subscription rotations—locally on macOS, or remotely from any machine (another Mac, a Linux devbox, or a cloud VM) over `rex forward` or Tailscale.
-
-[![CI](https://github.com/hraness/vapor-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/hraness/vapor-browser/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-&nbsp;·&nbsp;
-**[vapor.town](https://vapor.town)**
-&nbsp;·&nbsp;
-**[vapor](https://github.com/hraness/vapor)**
-&nbsp;·&nbsp;
-**[vapor-plugin-claude-reset](https://github.com/hraness/vapor-plugin-claude-reset)**
+<p align="center">
+  Persistent, isolated macOS <code>WKWebView</code> browser daemon and MCP server for coding agents.
+  <br />
+  Share authenticated browser profiles across tools, sessions, and subscription rotations—locally or over <code>rex forward</code> / Tailscale.
+  <br />
+  <a href="#about">About</a>
+  ·
+  <a href="#install--quick-start">Install</a>
+  ·
+  <a href="#supported-agents">Agents</a>
+  ·
+  <a href="https://vapor.town/docs/getting-started">Documentation</a>
+  ·
+  <a href="https://vapor.town">vapor.town</a>
+</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/diagrams/architecture-light.svg">
   <img alt="vapor-browser architecture diagram" src="docs/diagrams/architecture-dark.svg" width="100%">
 </picture>
+
+## About
+
+`vapor-browser` decouples browser sessions from LLM subscriptions. Cookies, `localStorage`, and authenticated logins live inside named, isolated macOS `WKWebsiteDataStore` containers—no Chrome remote debugging hacks, no flaky browser extensions, and no re-authenticating when [Vapor](https://github.com/hraness/vapor) rotates accounts or when you switch between Claude Code, Codex, and Antigravity.
 
 ## Why `vapor-browser`?
 
