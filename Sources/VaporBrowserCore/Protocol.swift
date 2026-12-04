@@ -559,7 +559,7 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
         ),
         McpToolDefinition(
             name: "browser_show_window",
-            description: "Show or hide the interactive WebKit browser window (e.g. for human sign-in or visual inspection).",
+            description: "Show or hide the interactive WebKit browser window with a human handoff action footer (e.g. for human sign-in, 2FA, CAPTCHA, or visual inspection).",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -570,6 +570,14 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
                     "visible": .object([
                         "type": .string("boolean"),
                         "description": .string("Whether the window should be shown (true) or hidden (false). Defaults to true."),
+                    ]),
+                    "message": .object([
+                        "type": .string("string"),
+                        "description": .string("Clear, specific 1-sentence instruction shown in the native handoff footer telling the human what to do."),
+                    ]),
+                    "wait": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true, block until the human clicks Done or Cancel (or closes the window) and return structured JSON { status, tabId, url, title }."),
                     ]),
                 ]),
                 "additionalProperties": .bool(false),
@@ -598,7 +606,7 @@ public enum DaemonCommand: Codable, Equatable, Sendable {
     case reload(tabId: String)
     case logs(tabId: String, clear: Bool = false)
     case closeTab(tabId: String)
-    case showWindow(tabId: String?, visible: Bool)
+    case showWindow(tabId: String?, visible: Bool, message: String? = nil, wait: Bool? = nil)
 }
 
 /// Typed response returned by the local `vapor-browser` daemon.
@@ -691,6 +699,27 @@ public struct BrowserScreenshotResult: Codable, Equatable, Sendable {
     }
 }
 
+/// Structured outcome returned when a human completes or cancels an interactive handoff (`login` or `show --wait`).
+public struct HandoffResult: Codable, Equatable, Sendable {
+    public let status: String
+    public let tabId: String
+    public let url: String
+    public let title: String
+
+    public init(status: String, tabId: String, url: String, title: String) {
+        self.status = status
+        self.tabId = tabId
+        self.url = url
+        self.title = title
+    }
+}
+
+/// Default human-facing instruction messages displayed in the native handoff footer.
+public enum HandoffDefaults {
+    public static let loginMessage = "Sign in to this site, then click Done when finished."
+    public static let showMessage = "Review this page, then click Done to return control to the agent."
+}
+
 /// Errors thrown by default `BrowserEngine` extension methods when a backend does not implement an optional v1.1 capability.
 public enum BrowserEngineError: Error, LocalizedError, Equatable, Sendable {
     case unsupported(String)
@@ -725,6 +754,8 @@ public protocol BrowserEngine: Sendable {
     func logs(tabId: String, clear: Bool) async throws -> [DiagnosticEntry]
     func closeTab(tabId: String) async throws -> BrowserTabInfo
     func showWindow(tabId: String?, visible: Bool) async throws -> String
+    func showWindow(tabId: String?, visible: Bool, message: String?) async throws -> String
+    func showWindowAndWait(tabId: String?, message: String?) async throws -> HandoffResult
 }
 
 public extension BrowserEngine {
@@ -762,6 +793,22 @@ public extension BrowserEngine {
 
     func logs(tabId: String, clear: Bool) async throws -> [DiagnosticEntry] {
         []
+    }
+
+    func showWindow(tabId: String?, visible: Bool, message: String?) async throws -> String {
+        try await showWindow(tabId: tabId, visible: visible)
+    }
+
+    func showWindowAndWait(tabId: String?, message: String?) async throws -> HandoffResult {
+        _ = try await showWindow(tabId: tabId, visible: true, message: message)
+        let tabs = try await listTabs(profile: nil)
+        let tab = tabId.flatMap { id in tabs.first(where: { $0.tabId == id }) } ?? tabs.last
+        return HandoffResult(
+            status: "done",
+            tabId: tab?.tabId ?? tabId ?? "",
+            url: tab?.url ?? "",
+            title: tab?.title ?? ""
+        )
     }
 }
 
@@ -926,8 +973,12 @@ public struct McpDispatcher: Sendable {
             case .closeTab(let tabId):
                 let tab = try await engine.closeTab(tabId: tabId)
                 return .success(try JSONValue.fromEncodable(tab))
-            case .showWindow(let tabId, let visible):
-                let msg = try await engine.showWindow(tabId: tabId, visible: visible)
+            case .showWindow(let tabId, let visible, let message, let wait):
+                if visible && (wait == true) {
+                    let handoff = try await engine.showWindowAndWait(tabId: tabId, message: message)
+                    return .success(try JSONValue.fromEncodable(handoff))
+                }
+                let msg = try await engine.showWindow(tabId: tabId, visible: visible, message: message)
                 return .success(.object(["message": .string(msg)]))
             }
         } catch {
@@ -1119,10 +1170,19 @@ public struct McpDispatcher: Sendable {
             let tab = try await engine.closeTab(tabId: tabId)
             return .text("Closed \(tab.tabId) (profile: \(tab.profile))")
 
-        case "browser_show_window":
+        case "browser_show_window", "browser_show":
             let tabId = args["tabId"]?.stringValue
             let visible = args["visible"]?.boolValue ?? true
-            let msg = try await engine.showWindow(tabId: tabId, visible: visible)
+            let message = args["message"]?.stringValue
+            let wait = args["wait"]?.boolValue ?? false
+            if visible && wait {
+                let handoff = try await engine.showWindowAndWait(tabId: tabId, message: message)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let jsonData = try encoder.encode(handoff)
+                return .text(String(decoding: jsonData, as: UTF8.self))
+            }
+            let msg = try await engine.showWindow(tabId: tabId, visible: visible, message: message)
             return .text(msg)
 
         default:

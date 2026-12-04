@@ -10,8 +10,8 @@ DEFAULT_BUILD_NUMBER="$(sed -nE 's/^[[:space:]]*public[[:space:]]+static[[:space
 
 BINARY_PATH=""
 OUT_DIR="dist"
-VERSION="${DEFAULT_VERSION:-0.2.1}"
-BUILD_NUMBER="${DEFAULT_BUILD_NUMBER:-2}"
+VERSION="${DEFAULT_VERSION:-0.3.0}"
+BUILD_NUMBER="${DEFAULT_BUILD_NUMBER:-3}"
 
 usage() {
     cat <<EOF
@@ -92,16 +92,28 @@ if [[ -z "$SPARKLE_SRC" || ! -d "$SPARKLE_SRC" ]]; then
     exit 1
 fi
 
-APP_PATH="${OUT_DIR%/}/VaporBrowser.app"
+if [[ "$OUT_DIR" == *.app ]]; then
+    APP_PATH="$OUT_DIR"
+else
+    APP_PATH="${OUT_DIR%/}/VaporBrowser.app"
+fi
 CONTENTS_DIR="$APP_PATH/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
 FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
 SPARKLE_DST="$FRAMEWORKS_DIR/Sparkle.framework"
 
 echo "==> Assembling $APP_PATH (v$VERSION, build $BUILD_NUMBER)..."
 rm -rf "$APP_PATH"
-mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$FRAMEWORKS_DIR"
 install -m 755 "$BINARY_PATH" "$MACOS_DIR/vapor-browser"
+
+ICON_SRC="$REPO_ROOT/Resources/AppIcon.icns"
+if [[ -f "$ICON_SRC" ]]; then
+    cp "$ICON_SRC" "$RESOURCES_DIR/AppIcon.icns"
+else
+    echo "warning: AppIcon.icns not found at $ICON_SRC (run scripts/generate-icon.sh)" >&2
+fi
 
 echo "==> Embedding Sparkle.framework via ditto..."
 ditto "$SPARKLE_SRC" "$SPARKLE_DST"
@@ -135,6 +147,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <string>Vapor Browser</string>
     <key>CFBundleExecutable</key>
     <string>vapor-browser</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

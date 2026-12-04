@@ -28,6 +28,7 @@ jobs:
     outputs:
       should_release: ${{ steps.gate.outputs.should_release }}
       version: ${{ steps.gate.outputs.version }}
+      build_number: ${{ steps.gate.outputs.build_number }}
       tag: ${{ steps.gate.outputs.tag }}
     steps:
       - name: Checkout
@@ -66,10 +67,14 @@ jobs:
             fi
           fi
 
+          BUILD_NUM="$(sed -nE 's/^[[:space:]]*public[[:space:]]+static[[:space:]]+let[[:space:]]+buildNumber[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Sources/VaporBrowserCore/Lifecycle.swift | head -n 1)"
+          BUILD_NUM="${BUILD_NUM:-1}"
+
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved version=${VER}, tag=${TAG}, should_release=${SHOULD_RELEASE}"
+          echo "Resolved version=${VER}, build_number=${BUILD_NUM}, tag=${TAG}, should_release=${SHOULD_RELEASE}"
 
   release-macos:
     name: Build, Sign & Release macOS App Bundle
@@ -80,7 +85,7 @@ jobs:
       app_name: VaporBrowser
       bundle_script: scripts/bundle-app.sh
       version: ${{ needs.plan.outputs.version }}
-      build_number: "2"
+      build_number: ${{ needs.plan.outputs.build_number }}
       enable_sparkle: true
       create_dmg: false
     secrets: inherit

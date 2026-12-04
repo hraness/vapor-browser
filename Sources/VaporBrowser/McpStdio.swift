@@ -24,8 +24,8 @@ enum McpStdio {
         }.value
 
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 3600
+        config.timeoutIntervalForResource = 3600
         let session = URLSession(configuration: config)
 
         logStderr("MCP stdio bridge started (forwarding to \(mcpEndpoint))")
