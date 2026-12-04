@@ -134,7 +134,7 @@ jobs:
           APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [[ -z "$APPLE_NOTARY_KEY_ID" || -z "$APPLE_NOTARY_ISSUER_ID" || -z "$APPLE_NOTARY_KEY_P8" ]]; then
+          if [[ -z "$APPLE_NOTARY_KEY_ID" || -z "$APPLE_NOTARY_KEY_P8" ]]; then
             echo "Apple notarization secrets not configured; skipping notarization."
             exit 0
           fi
@@ -143,11 +143,18 @@ jobs:
           printf '%s\n' "$APPLE_NOTARY_KEY_P8" > "$AUTH_KEY_PATH"
           chmod 600 "$AUTH_KEY_PATH"
 
-          xcrun notarytool submit "$ARCHIVE" \
-            --key "$AUTH_KEY_PATH" \
-            --key-id "$APPLE_NOTARY_KEY_ID" \
-            --issuer "$APPLE_NOTARY_ISSUER_ID" \
-            --wait
+          if [[ -n "$APPLE_NOTARY_ISSUER_ID" ]]; then
+            xcrun notarytool submit "$ARCHIVE" \
+              --key "$AUTH_KEY_PATH" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --wait
+          else
+            xcrun notarytool submit "$ARCHIVE" \
+              --key "$AUTH_KEY_PATH" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --wait
+          fi
 
           xcrun stapler staple dist/VaporBrowser.app
           rm -f "$ARCHIVE"
