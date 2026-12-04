@@ -1,4 +1,14 @@
-# vapor-browser
+<p align="center">
+  <a href="https://vapor.town">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://vapor.town/brand/vapor-mark-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="https://vapor.town/brand/vapor-mark-light.svg" />
+      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="64" height="64" />
+    </picture>
+  </a>
+</p>
+
+<h1 align="center">vapor-browser</h1>
 
 Standalone, agent-agnostic macOS `WKWebView` browser daemon and MCP server that lets all of your coding agents share persistent, isolated browser profiles across tools, sessions, and subscription rotations—locally on macOS, or remotely from any machine (another Mac, a Linux devbox, or a cloud VM) over `rex forward` or Tailscale.
 
