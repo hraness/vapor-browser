@@ -6,6 +6,18 @@ import XCTest
 actor MockBrowserEngine: BrowserEngine {
     private var ledger = BrowserSessionLedger()
     private var windowVisible = false
+    private var diagnosticsByTab: [String: TabDiagnosticBuffer] = [:]
+    private(set) var lastSnapshotSelector: String?
+    private(set) var lastSnapshotMaxElements: Int?
+    private(set) var lastScreenshotAnnotated: Bool = false
+    private(set) var lastWaitTimeout: Double?
+    var waitShouldMatch: Bool = true
+
+    func seedDiagnostic(tabId: String, entry: DiagnosticEntry) {
+        var buf = diagnosticsByTab[tabId] ?? TabDiagnosticBuffer()
+        buf.append(entry)
+        diagnosticsByTab[tabId] = buf
+    }
 
     func listTabs(profile: String?) async throws -> [BrowserTabInfo] {
         ledger.listTabs(profile: profile).map(BrowserTabInfo.init(record:))
@@ -22,21 +34,33 @@ actor MockBrowserEngine: BrowserEngine {
     }
 
     func snapshot(tabId: String) async throws -> PageSnapshot {
+        try await snapshot(tabId: tabId, selector: nil, maxElements: nil)
+    }
+
+    func snapshot(tabId: String, selector: String?, maxElements: Int?) async throws -> PageSnapshot {
         guard let existing = ledger.tab(for: tabId) else {
             if ledger.closedTabs.contains(tabId) {
                 throw SessionError.tabClosed(tabId: tabId)
             }
             throw SessionError.tabNotFound(tabId: tabId)
         }
-        let elements = [
+        lastSnapshotSelector = selector
+        lastSnapshotMaxElements = maxElements
+        let allElements = [
             SnapshotElement(ref: "@e1", role: "button", name: "Sign in", selector: "#signin", tag: "button"),
             SnapshotElement(ref: "@e2", role: "textbox", name: "Email", selector: "input[name=\"email\"]", tag: "input", value: ""),
         ]
+        let capped: [SnapshotElement]
+        if let maxElements, maxElements < allElements.count {
+            capped = Array(allElements.prefix(maxElements))
+        } else {
+            capped = allElements
+        }
         let updated = try ledger.recordSnapshot(
             tabId: tabId,
             url: existing.url,
             title: "Page for \(existing.url)",
-            refs: elements.map(\.ref)
+            refs: capped.map(\.ref)
         )
         return PageSnapshot(
             tabId: updated.tabId,
@@ -44,9 +68,20 @@ actor MockBrowserEngine: BrowserEngine {
             url: updated.url,
             title: updated.title,
             epoch: updated.epoch,
-            elements: elements,
-            textPreview: "Mock body for \(updated.url)"
+            elements: capped,
+            textPreview: "Mock body for \(updated.url)",
+            totalElementCount: allElements.count,
+            diagnosticSummary: diagnosticsByTab[tabId]?.summaryLine()
         )
+    }
+
+    func clickXY(tabId: String, x: Double, y: Double) async throws -> String {
+        guard ledger.tab(for: tabId) != nil else {
+            throw ledger.closedTabs.contains(tabId)
+                ? SessionError.tabClosed(tabId: tabId)
+                : SessionError.tabNotFound(tabId: tabId)
+        }
+        return "Clicked (\(x), \(y)) on \(tabId)"
     }
 
     func click(tabId: String, ref: String, epoch: UInt64) async throws -> BrowserActionResult {
@@ -79,17 +114,72 @@ actor MockBrowserEngine: BrowserEngine {
     }
 
     func screenshot(tabId: String, path: String?) async throws -> BrowserScreenshotResult {
+        try await screenshot(tabId: tabId, path: path, annotate: false)
+    }
+
+    func screenshot(tabId: String, path: String?, annotate: Bool) async throws -> BrowserScreenshotResult {
         guard ledger.tab(for: tabId) != nil else {
             throw ledger.closedTabs.contains(tabId)
                 ? SessionError.tabClosed(tabId: tabId)
                 : SessionError.tabNotFound(tabId: tabId)
         }
+        lastScreenshotAnnotated = annotate
         return BrowserScreenshotResult(
             tabId: tabId,
             mimeType: "image/png",
             base64Data: "iVBORw0KGgo=",
             savedPath: path
         )
+    }
+
+    func press(tabId: String, key: String) async throws -> String {
+        guard ledger.tab(for: tabId) != nil else {
+            throw ledger.closedTabs.contains(tabId)
+                ? SessionError.tabClosed(tabId: tabId)
+                : SessionError.tabNotFound(tabId: tabId)
+        }
+        return "Pressed \(key) on \(tabId)"
+    }
+
+    func wait(tabId: String, selector: String?, text: String?, timeoutSecs: Double) async throws -> Bool {
+        guard ledger.tab(for: tabId) != nil else {
+            throw ledger.closedTabs.contains(tabId)
+                ? SessionError.tabClosed(tabId: tabId)
+                : SessionError.tabNotFound(tabId: tabId)
+        }
+        lastWaitTimeout = timeoutSecs
+        return waitShouldMatch
+    }
+
+    func back(tabId: String) async throws -> String {
+        guard ledger.tab(for: tabId) != nil else {
+            throw ledger.closedTabs.contains(tabId)
+                ? SessionError.tabClosed(tabId: tabId)
+                : SessionError.tabNotFound(tabId: tabId)
+        }
+        return "Navigated back on \(tabId)"
+    }
+
+    func reload(tabId: String) async throws -> String {
+        guard ledger.tab(for: tabId) != nil else {
+            throw ledger.closedTabs.contains(tabId)
+                ? SessionError.tabClosed(tabId: tabId)
+                : SessionError.tabNotFound(tabId: tabId)
+        }
+        return "Reloaded \(tabId)"
+    }
+
+    func logs(tabId: String, clear: Bool) async throws -> [DiagnosticEntry] {
+        guard ledger.tab(for: tabId) != nil else {
+            throw ledger.closedTabs.contains(tabId)
+                ? SessionError.tabClosed(tabId: tabId)
+                : SessionError.tabNotFound(tabId: tabId)
+        }
+        let entries = diagnosticsByTab[tabId]?.entries() ?? []
+        if clear {
+            diagnosticsByTab[tabId]?.clear()
+        }
+        return entries
     }
 
     func closeTab(tabId: String) async throws -> BrowserTabInfo {
@@ -128,10 +218,10 @@ final class McpDispatcherTests: XCTestCase {
         XCTAssertEqual(pingResp?.id, .string("p1"))
         XCTAssertNil(pingResp?.error)
 
-        // 4. tools/list verifies all 10 canonical tools
+        // 4. tools/list verifies all 15 canonical tools
         let listResp = await dispatcher.handle(McpRequest(id: .int(2), method: "tools/list"))
         let tools = listResp?.result?["tools"]?.arrayValue ?? []
-        XCTAssertEqual(tools.count, 10)
+        XCTAssertEqual(tools.count, 15)
         let toolNames = Set(tools.compactMap { $0["name"]?.stringValue })
         XCTAssertEqual(toolNames, [
             "browser_tabs",
@@ -142,6 +232,11 @@ final class McpDispatcherTests: XCTestCase {
             "browser_type",
             "browser_eval",
             "browser_screenshot",
+            "browser_press",
+            "browser_wait",
+            "browser_back",
+            "browser_reload",
+            "browser_logs",
             "browser_close",
             "browser_show_window",
         ])
@@ -285,6 +380,163 @@ final class McpDispatcherTests: XCTestCase {
 
         let violations = await engine.invariants()
         XCTAssertTrue(violations.isEmpty, "Unexpected invariant violations: \(violations)")
+    }
+
+    func testV11ToolsAndDaemonCommands() async throws {
+        let engine = MockBrowserEngine()
+        let dispatcher = McpDispatcher(engine: engine)
+
+        _ = await callTool(
+            dispatcher,
+            id: 1,
+            name: "browser_open",
+            arguments: ["url": .string("https://example.com/app")]
+        )
+        await engine.seedDiagnostic(
+            tabId: "tab_1",
+            entry: DiagnosticEntry(
+                timestampMs: 1000,
+                kind: .consoleError,
+                message: "TypeError: undefined",
+                url: "https://example.com/app.js",
+                status: nil
+            )
+        )
+
+        // browser_snapshot with selector & max_elements
+        let snapResp = await callTool(
+            dispatcher,
+            id: 2,
+            name: "browser_snapshot",
+            arguments: [
+                "tabId": .string("tab_1"),
+                "selector": .string("main"),
+                "max_elements": .int(1),
+            ]
+        )
+        XCTAssertNil(snapResp.isError)
+        let snapText = snapResp.content.first?.text ?? ""
+        XCTAssertTrue(snapText.contains("... 1 more elements (use --selector or --max-elements)"))
+        XCTAssertTrue(snapText.contains("! 1 console error"))
+        let capturedSelector = await engine.lastSnapshotSelector
+        let capturedMax = await engine.lastSnapshotMaxElements
+        XCTAssertEqual(capturedSelector, "main")
+        XCTAssertEqual(capturedMax, 1)
+
+        // browser_click with x/y coordinates
+        let xyResp = await callTool(
+            dispatcher,
+            id: 3,
+            name: "browser_click",
+            arguments: [
+                "tabId": .string("tab_1"),
+                "x": .double(120.5),
+                "y": .int(240),
+            ]
+        )
+        XCTAssertNil(xyResp.isError)
+        XCTAssertEqual(xyResp.content.first?.text, "Clicked (120.5, 240.0) on tab_1")
+
+        // browser_press
+        let pressResp = await callTool(
+            dispatcher,
+            id: 4,
+            name: "browser_press",
+            arguments: ["tabId": .string("tab_1"), "key": .string("Escape")]
+        )
+        XCTAssertNil(pressResp.isError)
+        XCTAssertEqual(pressResp.content.first?.text, "Pressed Escape on tab_1")
+
+        // browser_wait (matched)
+        let waitResp = await callTool(
+            dispatcher,
+            id: 5,
+            name: "browser_wait",
+            arguments: [
+                "tabId": .string("tab_1"),
+                "selector": .string(".ready"),
+                "text": .string("Loaded"),
+                "timeout": .double(5.5),
+            ]
+        )
+        XCTAssertNil(waitResp.isError)
+        XCTAssertTrue(waitResp.content.first?.text?.contains("matched") == true)
+        let waitTimeout = await engine.lastWaitTimeout
+        XCTAssertEqual(waitTimeout, 5.5)
+
+        // browser_back & browser_reload
+        let backResp = await callTool(
+            dispatcher,
+            id: 6,
+            name: "browser_back",
+            arguments: ["tabId": .string("tab_1")]
+        )
+        XCTAssertNil(backResp.isError)
+        XCTAssertEqual(backResp.content.first?.text, "Navigated back on tab_1")
+
+        let reloadResp = await callTool(
+            dispatcher,
+            id: 7,
+            name: "browser_reload",
+            arguments: ["tabId": .string("tab_1")]
+        )
+        XCTAssertNil(reloadResp.isError)
+        XCTAssertEqual(reloadResp.content.first?.text, "Reloaded tab_1")
+
+        // browser_screenshot with annotate: true
+        let shotResp = await callTool(
+            dispatcher,
+            id: 8,
+            name: "browser_screenshot",
+            arguments: ["tabId": .string("tab_1"), "annotate": .bool(true)]
+        )
+        XCTAssertNil(shotResp.isError)
+        let wasAnnotated = await engine.lastScreenshotAnnotated
+        XCTAssertTrue(wasAnnotated)
+
+        // browser_logs (read without clearing, then clear)
+        let logsResp1 = await callTool(
+            dispatcher,
+            id: 9,
+            name: "browser_logs",
+            arguments: ["tabId": .string("tab_1"), "clear": .bool(false)]
+        )
+        XCTAssertNil(logsResp1.isError)
+        XCTAssertTrue(logsResp1.content.first?.text?.contains("TypeError: undefined") == true)
+
+        let logsResp2 = await callTool(
+            dispatcher,
+            id: 10,
+            name: "browser_logs",
+            arguments: ["tabId": .string("tab_1"), "clear": .bool(true)]
+        )
+        XCTAssertNil(logsResp2.isError)
+        XCTAssertTrue(logsResp2.content.first?.text?.contains("TypeError: undefined") == true)
+
+        let logsResp3 = await callTool(
+            dispatcher,
+            id: 11,
+            name: "browser_logs",
+            arguments: ["tabId": .string("tab_1")]
+        )
+        XCTAssertNil(logsResp3.isError)
+        XCTAssertEqual(logsResp3.content.first?.text, "No diagnostic logs.")
+
+        // DaemonCommand dispatch for new commands
+        let cmdXY = await dispatcher.dispatchDaemonCommand(.clickXY(tabId: "tab_1", x: 10, y: 20))
+        XCTAssertTrue(cmdXY.ok)
+        let cmdPress = await dispatcher.dispatchDaemonCommand(.press(tabId: "tab_1", key: "Enter"))
+        XCTAssertTrue(cmdPress.ok)
+        let cmdWait = await dispatcher.dispatchDaemonCommand(.wait(tabId: "tab_1", selector: ".ok", text: nil, timeoutSecs: 2.0))
+        XCTAssertTrue(cmdWait.ok)
+        XCTAssertEqual(cmdWait.data?["matched"]?.boolValue, true)
+        let cmdBack = await dispatcher.dispatchDaemonCommand(.back(tabId: "tab_1"))
+        XCTAssertTrue(cmdBack.ok)
+        let cmdReload = await dispatcher.dispatchDaemonCommand(.reload(tabId: "tab_1"))
+        XCTAssertTrue(cmdReload.ok)
+        let cmdLogs = await dispatcher.dispatchDaemonCommand(.logs(tabId: "tab_1", clear: false))
+        XCTAssertTrue(cmdLogs.ok)
+        XCTAssertEqual(cmdLogs.data?.arrayValue?.count, 0)
     }
 
     private func callTool(

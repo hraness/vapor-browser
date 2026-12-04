@@ -33,11 +33,13 @@ public enum WebKitEngineError: Error, LocalizedError, Sendable {
     }
 }
 
-/// Per-tab WebKit navigation and UI delegate that coordinates async load completion.
+/// Per-tab WebKit navigation and UI delegate that coordinates async load completion
+/// and auto-dismisses JavaScript dialogs so background tabs never hang.
 @MainActor
 final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private(set) var isLoading = false
+    var onDiagnostic: ((DiagnosticEntry) -> Void)?
 
     func beginNavigation() {
         isLoading = true
@@ -132,6 +134,82 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
         }
         return nil
     }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor () -> Void
+    ) {
+        recordDialog(kind: "alert", message: message, frame: frame, webView: webView)
+        completionHandler()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor (Bool) -> Void
+    ) {
+        recordDialog(kind: "confirm", message: message, frame: frame, webView: webView)
+        completionHandler(false)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor (String?) -> Void
+    ) {
+        recordDialog(kind: "prompt", message: prompt, frame: frame, webView: webView)
+        completionHandler(nil)
+    }
+
+    private func recordDialog(kind: String, message: String, frame: WKFrameInfo, webView: WKWebView) {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let url = frame.request.url?.absoluteString ?? webView.url?.absoluteString
+        let entry = DiagnosticEntry(
+            timestampMs: nowMs,
+            kind: .dialog,
+            message: "\(kind): \(message)",
+            url: url
+        )
+        onDiagnostic?(entry)
+    }
+}
+
+/// Weakly-scoped `WKScriptMessageHandler` forwarding passive page diagnostics from
+/// `window.webkit.messageHandlers.vaporDiag` into a tab's `TabDiagnosticBuffer` without retain cycles.
+@MainActor
+private final class TabDiagnosticsMessageHandler: NSObject, WKScriptMessageHandler {
+    static let handlerName = "vaporDiag"
+    weak var owner: TabHandle?
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == Self.handlerName,
+              let dict = message.body as? [String: Any],
+              let kindRaw = dict["kind"] as? String,
+              let kind = DiagnosticKind(rawValue: kindRaw),
+              let msg = dict["message"] as? String
+        else {
+            return
+        }
+        let url = dict["url"] as? String
+        let status: Int? = (dict["status"] as? NSNumber)?.intValue
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let entry = DiagnosticEntry(
+            timestampMs: nowMs,
+            kind: kind,
+            message: msg,
+            url: url,
+            status: status
+        )
+        owner?.diagnostics.append(entry)
+    }
 }
 
 /// Live WebKit tab container pairing a `WKWebView` with an offscreen/hidden `NSWindow`.
@@ -142,6 +220,8 @@ final class TabHandle {
     let window: NSWindow
     let webView: WKWebView
     let delegate: TabNavigationDelegate
+    var diagnostics = TabDiagnosticBuffer(capacity: 100)
+    private let diagnosticsHandler: TabDiagnosticsMessageHandler
 
     init(tabId: String, profile: String, dataStore: WKWebsiteDataStore) {
         self.tabId = tabId
@@ -158,8 +238,20 @@ final class TabHandle {
         window.isReleasedWhenClosed = false
         window.center()
 
+        let userContentController = WKUserContentController()
+        let diagScript = WKUserScript(
+            source: diagnosticsUserScriptJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        userContentController.addUserScript(diagScript)
+
+        let diagHandler = TabDiagnosticsMessageHandler()
+        userContentController.add(diagHandler, name: TabDiagnosticsMessageHandler.handlerName)
+
         let config = WKWebViewConfiguration()
         config.websiteDataStore = dataStore
+        config.userContentController = userContentController
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
         let webView = WKWebView(frame: rect, configuration: config)
@@ -174,6 +266,22 @@ final class TabHandle {
         self.window = window
         self.webView = webView
         self.delegate = delegate
+        self.diagnosticsHandler = diagHandler
+
+        diagHandler.owner = self
+        delegate.onDiagnostic = { [weak self] entry in
+            self?.diagnostics.append(entry)
+        }
+    }
+
+    func tearDown() {
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: TabDiagnosticsMessageHandler.handlerName
+        )
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        delegate.onDiagnostic = nil
+        diagnosticsHandler.owner = nil
     }
 }
 
@@ -274,10 +382,19 @@ public final class WebKitEngine: BrowserEngine {
     }
 
     public func snapshot(tabId: String) async throws -> PageSnapshot {
+        try await snapshot(tabId: tabId, selector: nil, maxElements: nil)
+    }
+
+    public func snapshot(
+        tabId: String,
+        selector: String?,
+        maxElements: Int?
+    ) async throws -> PageSnapshot {
         let existing = try requireOpenRecord(tabId: tabId)
         let handle = try requireTabHandle(tabId: tabId)
 
-        let rawResult = try await handle.webView.evaluateJavaScript(snapshotExtractionJS)
+        let script = snapshotExtractionJS(selector: selector, maxElements: maxElements ?? 150)
+        let rawResult = try await handle.webView.evaluateJavaScript(script)
         guard let jsonString = rawResult as? String else {
             throw WebKitEngineError.invalidSnapshotPayload("Expected JSON string from snapshotExtractionJS")
         }
@@ -306,7 +423,9 @@ public final class WebKitEngine: BrowserEngine {
             title: updated.title,
             epoch: updated.epoch,
             elements: payload.elements,
-            textPreview: payload.textPreview
+            textPreview: payload.textPreview,
+            totalElementCount: payload.totalElementCount,
+            diagnosticSummary: handle.diagnostics.summaryLine()
         )
     }
 
@@ -325,6 +444,17 @@ public final class WebKitEngine: BrowserEngine {
             epoch: record.epoch,
             message: "Clicked \(canonicalRef) on \(record.tabId) at epoch \(record.epoch)"
         )
+    }
+
+    public func clickXY(tabId: String, x: Double, y: Double) async throws -> String {
+        _ = try requireOpenRecord(tabId: tabId)
+        let handle = try requireTabHandle(tabId: tabId)
+
+        let script = clickXYJS(x: x, y: y)
+        let rawResult = try await handle.webView.evaluateJavaScript(script)
+        try validateJSActionResult(rawResult, action: "click at (\(x), \(y))")
+
+        return "Clicked (\(x), \(y)) on \(tabId)"
     }
 
     public func type(
@@ -360,11 +490,39 @@ public final class WebKitEngine: BrowserEngine {
     }
 
     public func screenshot(tabId: String, path: String?) async throws -> BrowserScreenshotResult {
+        try await screenshot(tabId: tabId, path: path, annotate: false)
+    }
+
+    public func screenshot(
+        tabId: String,
+        path: String?,
+        annotate: Bool
+    ) async throws -> BrowserScreenshotResult {
         _ = try requireOpenRecord(tabId: tabId)
         let handle = try requireTabHandle(tabId: tabId)
 
-        let config = WKSnapshotConfiguration()
-        let image = try await handle.webView.takeSnapshot(configuration: config)
+        let image: NSImage
+        if annotate {
+            _ = try await handle.webView.evaluateJavaScript(annotateOverlayJS)
+            do {
+                _ = try? await handle.webView.callAsyncJavaScript(
+                    "await new Promise(r => { let done = false; const fin = () => { if (!done) { done = true; r(); } }; requestAnimationFrame(() => requestAnimationFrame(fin)); setTimeout(fin, 100); }); return true;",
+                    arguments: [:],
+                    in: nil,
+                    contentWorld: .page
+                )
+                let config = WKSnapshotConfiguration()
+                image = try await handle.webView.takeSnapshot(configuration: config)
+            } catch {
+                _ = try? await handle.webView.evaluateJavaScript(removeAnnotateOverlayJS)
+                throw error
+            }
+            _ = try? await handle.webView.evaluateJavaScript(removeAnnotateOverlayJS)
+        } else {
+            let config = WKSnapshotConfiguration()
+            image = try await handle.webView.takeSnapshot(configuration: config)
+        }
+
         guard let tiffData = image.tiffRepresentation,
               let bitmap = NSBitmapImageRep(data: tiffData),
               let pngData = bitmap.representation(using: .png, properties: [:])
@@ -387,12 +545,105 @@ public final class WebKitEngine: BrowserEngine {
         )
     }
 
+    public func press(tabId: String, key: String) async throws -> String {
+        _ = try requireOpenRecord(tabId: tabId)
+        let handle = try requireTabHandle(tabId: tabId)
+
+        let script = pressKeyJS(key: key)
+        let rawResult = try await handle.webView.evaluateJavaScript(script)
+        try validateJSActionResult(rawResult, action: "press \(key)")
+
+        return "Pressed \(key) on \(tabId)"
+    }
+
+    public func wait(
+        tabId: String,
+        selector: String?,
+        text: String?,
+        timeoutSecs: Double
+    ) async throws -> Bool {
+        _ = try requireOpenRecord(tabId: tabId)
+        _ = try requireTabHandle(tabId: tabId)
+
+        let clampedTimeout = min(max(timeoutSecs.isFinite ? timeoutSecs : 10.0, 0.1), 120.0)
+        let script = waitConditionJS(selector: selector, text: text)
+        let deadline = ContinuousClock.now + .seconds(clampedTimeout)
+
+        while true {
+            _ = try requireOpenRecord(tabId: tabId)
+            let handle = try requireTabHandle(tabId: tabId)
+
+            if let raw = try? await handle.webView.evaluateJavaScript(script) {
+                if let matched = raw as? Bool, matched {
+                    return true
+                }
+                if let num = raw as? NSNumber, num.boolValue {
+                    return true
+                }
+            }
+
+            if ContinuousClock.now >= deadline {
+                return false
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    public func back(tabId: String) async throws -> String {
+        let record = try requireOpenRecord(tabId: tabId)
+        let handle = try requireTabHandle(tabId: tabId)
+
+        let didGoBack = handle.webView.canGoBack
+        if didGoBack {
+            handle.delegate.beginNavigation()
+            handle.webView.goBack()
+            try? await handle.delegate.waitForLoad(urlDescription: "back", timeoutSeconds: 10.0)
+        }
+
+        let currentURL = handle.webView.url?.absoluteString ?? record.url
+        let resolvedURL = currentURL.isEmpty ? record.url : currentURL
+        if didGoBack {
+            _ = try ledger.navigate(tabId: tabId, url: resolvedURL)
+        }
+        let currentTitle = handle.webView.title ?? record.title
+        handle.window.title = makeWindowTitle(profile: record.profile, tabId: record.tabId, pageTitle: currentTitle)
+        return resolvedURL
+    }
+
+    public func reload(tabId: String) async throws -> String {
+        let record = try requireOpenRecord(tabId: tabId)
+        let handle = try requireTabHandle(tabId: tabId)
+
+        handle.delegate.beginNavigation()
+        handle.webView.reload()
+        try? await handle.delegate.waitForLoad(urlDescription: record.url, timeoutSeconds: 15.0)
+
+        let currentURL = handle.webView.url?.absoluteString ?? record.url
+        let resolvedURL = currentURL.isEmpty ? record.url : currentURL
+        _ = try ledger.navigate(tabId: tabId, url: resolvedURL)
+        let currentTitle = handle.webView.title ?? record.title
+        handle.window.title = makeWindowTitle(profile: record.profile, tabId: record.tabId, pageTitle: currentTitle)
+        return resolvedURL
+    }
+
+    public func logs(tabId: String, clear: Bool) async throws -> [DiagnosticEntry] {
+        _ = try requireOpenRecord(tabId: tabId)
+        let handle = try requireTabHandle(tabId: tabId)
+
+        let entries = handle.diagnostics.entries()
+        if clear {
+            handle.diagnostics.clear()
+        }
+        return entries
+    }
+
     public func closeTab(tabId: String) async throws -> BrowserTabInfo {
         let record = try ledger.closeTab(tabId: tabId)
         if let handle = tabs.removeValue(forKey: tabId) {
             tabOrder.removeAll { $0 == tabId }
             handle.delegate.cancelAll(error: SessionError.tabClosed(tabId: tabId))
             handle.webView.stopLoading()
+            handle.tearDown()
             handle.window.orderOut(nil)
             handle.window.close()
             updateActivationPolicyIfNoWindowsVisible()

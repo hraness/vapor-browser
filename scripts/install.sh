@@ -73,8 +73,12 @@ cat <<EOF
 
 Next steps:
   1. Ensure $INSTALL_DIR is on your PATH.
-  2. Print ready-to-paste MCP configuration for your coding agent(s):
+  2. Connect your coding agent(s):
 
+     # CLI-first skill for terminal agents (Claude Code, Codex, OpenCode, Antigravity):
+     vapor-browser skill
+
+     # Or print ready-to-paste MCP configuration (stdio / remote HTTP):
      vapor-browser mcp-config
 
      Supported agents:
@@ -84,7 +88,7 @@ Next steps:
 
      vapor-browser login work
 
-  4. Start the shared browser daemon (optional; MCP can also connect directly):
+  4. Start the shared browser daemon (optional; local CLI commands auto-start it):
 
-     vapor-browser daemon
+     vapor-browser serve
 EOF

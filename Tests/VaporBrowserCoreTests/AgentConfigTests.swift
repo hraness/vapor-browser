@@ -4,9 +4,10 @@ import XCTest
 
 final class AgentConfigTests: XCTestCase {
     func testAllNineAgentTargetsAreGenerated() {
+        XCTAssertEqual(AgentConfigGenerator.defaultDaemonURL, "http://127.0.0.1:7846")
         let all = AgentConfigGenerator.generateAll(
             binaryPath: "/usr/local/bin/vapor-browser",
-            daemonURL: "http://127.0.0.1:17777"
+            daemonURL: "http://127.0.0.1:7846"
         )
         XCTAssertEqual(all.count, 9)
 
@@ -27,7 +28,7 @@ final class AgentConfigTests: XCTestCase {
             let output = AgentConfigGenerator.generate(
                 for: target,
                 binaryPath: "/opt/bin/vapor-browser",
-                daemonURL: "http://127.0.0.1:17777"
+                daemonURL: "http://127.0.0.1:7846"
             )
             XCTAssertEqual(output.format, "json", "Expected JSON format for \(target)")
 
@@ -57,8 +58,8 @@ final class AgentConfigTests: XCTestCase {
                 XCTAssertEqual(stdio?["command"]?.stringValue, "/opt/bin/vapor-browser")
                 let remote = root["mcpServers"]?["vapor-browser-remote"]
                 XCTAssertEqual(remote?["transport"]?.stringValue, "streamable-http")
-                XCTAssertEqual(remote?["url"]?.stringValue, "http://127.0.0.1:17777/mcp")
-                XCTAssertTrue(output.cliCommand?.contains("rex forward") == true)
+                XCTAssertEqual(remote?["url"]?.stringValue, "http://127.0.0.1:7846/mcp")
+                XCTAssertEqual(output.cliCommand, "rex forward 7846:127.0.0.1:7846")
             default:
                 break
             }

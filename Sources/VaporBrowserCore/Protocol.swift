@@ -35,6 +35,14 @@ public enum JSONValue: Equatable, Hashable, Sendable {
         return UInt64(i)
     }
 
+    public var doubleValue: Double? {
+        switch self {
+        case .double(let d): return d
+        case .int(let i): return Double(i)
+        default: return nil
+        }
+    }
+
     public var objectValue: [String: JSONValue]? {
         if case .object(let o) = self { return o }
         return nil
@@ -254,7 +262,7 @@ public struct McpCallToolResult: Codable, Equatable, Sendable {
 
 // MARK: - Canonical MCP Tool Catalog
 
-/// Returns the 10 canonical agent-friendly MCP tools exposed by `vapor-browser`.
+/// Returns the 15 canonical agent-friendly MCP tools exposed by `vapor-browser`.
 public func mcpToolDefinitions() -> [McpToolDefinition] {
     [
         McpToolDefinition(
@@ -318,6 +326,14 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
                         "type": .string("string"),
                         "description": .string("Target tab identifier."),
                     ]),
+                    "selector": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional CSS selector to scope the snapshot to a subtree (e.g. 'main' or '#form')."),
+                    ]),
+                    "max_elements": .object([
+                        "type": .string("integer"),
+                        "description": .string("Optional maximum number of interactive elements to include (default 150)."),
+                    ]),
                 ]),
                 "required": .array([.string("tabId")]),
                 "additionalProperties": .bool(false),
@@ -325,7 +341,7 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
         ),
         McpToolDefinition(
             name: "browser_click",
-            description: "Click an element ref (e.g. '@e1') captured at a specific snapshot epoch. Fails closed if the epoch is stale.",
+            description: "Click an element ref (e.g. '@e1') at a specific snapshot epoch, or click viewport coordinates (x, y). Fails closed if the epoch is stale.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -341,8 +357,16 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
                         "type": .string("integer"),
                         "description": .string("Snapshot epoch from browser_snapshot to guard against stale DOM actions."),
                     ]),
+                    "x": .object([
+                        "type": .string("number"),
+                        "description": .string("Viewport X coordinate for coordinate-based click (must be paired with y)."),
+                    ]),
+                    "y": .object([
+                        "type": .string("number"),
+                        "description": .string("Viewport Y coordinate for coordinate-based click (must be paired with x)."),
+                    ]),
                 ]),
-                "required": .array([.string("tabId"), .string("ref"), .string("epoch")]),
+                "required": .array([.string("tabId")]),
                 "additionalProperties": .bool(false),
             ])
         ),
@@ -398,7 +422,7 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
         ),
         McpToolDefinition(
             name: "browser_screenshot",
-            description: "Capture a PNG screenshot of the target tab, optionally saving to a file path.",
+            description: "Capture a PNG screenshot of the target tab, optionally saving to a file path or overlaying @eN ref badges.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -409,6 +433,105 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
                     "path": .object([
                         "type": .string("string"),
                         "description": .string("Optional local file path to write the PNG screenshot."),
+                    ]),
+                    "annotate": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Whether to overlay @eN ref badges on interactive elements during capture (default false)."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_press",
+            description: "Dispatch a keyboard key press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown') to the active element in a tab.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                    "key": .object([
+                        "type": .string("string"),
+                        "description": .string("DOM KeyboardEvent.key value, e.g. 'Enter', 'Escape', 'Tab'."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId"), .string("key")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_wait",
+            description: "Wait until a CSS selector appears and/or text is visible in the tab, up to timeout seconds.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                    "selector": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional CSS selector that must match an element."),
+                    ]),
+                    "text": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional substring that must appear in document.body.innerText."),
+                    ]),
+                    "timeout": .object([
+                        "type": .string("number"),
+                        "description": .string("Maximum seconds to wait before timing out (default 10)."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_back",
+            description: "Navigate backward in the target tab's session history.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_reload",
+            description: "Reload the current page in the target tab.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                ]),
+                "required": .array([.string("tabId")]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        McpToolDefinition(
+            name: "browser_logs",
+            description: "Read passive diagnostic logs (console errors/warnings, uncaught page errors, failed network requests, dialogs) for a tab.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tabId": .object([
+                        "type": .string("string"),
+                        "description": .string("Target tab identifier."),
+                    ]),
+                    "clear": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Whether to clear the tab's diagnostic buffer after reading (default false)."),
                     ]),
                 ]),
                 "required": .array([.string("tabId")]),
@@ -459,11 +582,17 @@ public enum DaemonCommand: Codable, Equatable, Sendable {
     case listTabs(profile: String?)
     case openTab(url: String, profile: String?)
     case navigate(tabId: String, url: String)
-    case snapshot(tabId: String)
+    case snapshot(tabId: String, selector: String? = nil, maxElements: Int? = nil)
     case click(tabId: String, ref: String, epoch: UInt64)
+    case clickXY(tabId: String, x: Double, y: Double)
     case type(tabId: String, ref: String, text: String, epoch: UInt64, submit: Bool)
     case eval(tabId: String, expression: String)
-    case screenshot(tabId: String, path: String?)
+    case screenshot(tabId: String, path: String?, annotate: Bool = false)
+    case press(tabId: String, key: String)
+    case wait(tabId: String, selector: String?, text: String?, timeoutSecs: Double = 10.0)
+    case back(tabId: String)
+    case reload(tabId: String)
+    case logs(tabId: String, clear: Bool = false)
     case closeTab(tabId: String)
     case showWindow(tabId: String?, visible: Bool)
 }
@@ -558,6 +687,18 @@ public struct BrowserScreenshotResult: Codable, Equatable, Sendable {
     }
 }
 
+/// Errors thrown by default `BrowserEngine` extension methods when a backend does not implement an optional v1.1 capability.
+public enum BrowserEngineError: Error, LocalizedError, Equatable, Sendable {
+    case unsupported(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupported(let operation):
+            return "Operation '\(operation)' is not supported by this browser engine"
+        }
+    }
+}
+
 /// Async backend abstraction for `vapor-browser`.
 /// Enables full MCP & daemon testing against an in-memory mock engine without GUI windows.
 public protocol BrowserEngine: Sendable {
@@ -565,12 +706,54 @@ public protocol BrowserEngine: Sendable {
     func openTab(url: String, profile: String?) async throws -> BrowserTabInfo
     func navigate(tabId: String, url: String) async throws -> BrowserTabInfo
     func snapshot(tabId: String) async throws -> PageSnapshot
+    func snapshot(tabId: String, selector: String?, maxElements: Int?) async throws -> PageSnapshot
     func click(tabId: String, ref: String, epoch: UInt64) async throws -> BrowserActionResult
+    func clickXY(tabId: String, x: Double, y: Double) async throws -> String
     func type(tabId: String, ref: String, text: String, epoch: UInt64, submit: Bool) async throws -> BrowserActionResult
     func eval(tabId: String, expression: String) async throws -> BrowserEvalResult
     func screenshot(tabId: String, path: String?) async throws -> BrowserScreenshotResult
+    func screenshot(tabId: String, path: String?, annotate: Bool) async throws -> BrowserScreenshotResult
+    func press(tabId: String, key: String) async throws -> String
+    func wait(tabId: String, selector: String?, text: String?, timeoutSecs: Double) async throws -> Bool
+    func back(tabId: String) async throws -> String
+    func reload(tabId: String) async throws -> String
+    func logs(tabId: String, clear: Bool) async throws -> [DiagnosticEntry]
     func closeTab(tabId: String) async throws -> BrowserTabInfo
     func showWindow(tabId: String?, visible: Bool) async throws -> String
+}
+
+public extension BrowserEngine {
+    func snapshot(tabId: String, selector: String?, maxElements: Int?) async throws -> PageSnapshot {
+        try await snapshot(tabId: tabId)
+    }
+
+    func clickXY(tabId: String, x: Double, y: Double) async throws -> String {
+        throw BrowserEngineError.unsupported("clickXY")
+    }
+
+    func screenshot(tabId: String, path: String?, annotate: Bool) async throws -> BrowserScreenshotResult {
+        try await screenshot(tabId: tabId, path: path)
+    }
+
+    func press(tabId: String, key: String) async throws -> String {
+        throw BrowserEngineError.unsupported("press")
+    }
+
+    func wait(tabId: String, selector: String?, text: String?, timeoutSecs: Double) async throws -> Bool {
+        throw BrowserEngineError.unsupported("wait")
+    }
+
+    func back(tabId: String) async throws -> String {
+        throw BrowserEngineError.unsupported("back")
+    }
+
+    func reload(tabId: String) async throws -> String {
+        throw BrowserEngineError.unsupported("reload")
+    }
+
+    func logs(tabId: String, clear: Bool) async throws -> [DiagnosticEntry] {
+        []
+    }
 }
 
 // MARK: - MCP JSON-RPC 2.0 Dispatcher
@@ -691,21 +874,39 @@ public struct McpDispatcher: Sendable {
             case .navigate(let tabId, let url):
                 let tab = try await engine.navigate(tabId: tabId, url: url)
                 return .success(try JSONValue.fromEncodable(tab))
-            case .snapshot(let tabId):
-                let snap = try await engine.snapshot(tabId: tabId)
+            case .snapshot(let tabId, let selector, let maxElements):
+                let snap = try await engine.snapshot(tabId: tabId, selector: selector, maxElements: maxElements)
                 return .success(try JSONValue.fromEncodable(snap))
             case .click(let tabId, let ref, let epoch):
                 let res = try await engine.click(tabId: tabId, ref: ref, epoch: epoch)
                 return .success(try JSONValue.fromEncodable(res))
+            case .clickXY(let tabId, let x, let y):
+                let msg = try await engine.clickXY(tabId: tabId, x: x, y: y)
+                return .success(.object(["message": .string(msg)]))
             case .type(let tabId, let ref, let text, let epoch, let submit):
                 let res = try await engine.type(tabId: tabId, ref: ref, text: text, epoch: epoch, submit: submit)
                 return .success(try JSONValue.fromEncodable(res))
             case .eval(let tabId, let expression):
                 let res = try await engine.eval(tabId: tabId, expression: expression)
                 return .success(try JSONValue.fromEncodable(res))
-            case .screenshot(let tabId, let path):
-                let res = try await engine.screenshot(tabId: tabId, path: path)
+            case .screenshot(let tabId, let path, let annotate):
+                let res = try await engine.screenshot(tabId: tabId, path: path, annotate: annotate)
                 return .success(try JSONValue.fromEncodable(res))
+            case .press(let tabId, let key):
+                let msg = try await engine.press(tabId: tabId, key: key)
+                return .success(.object(["message": .string(msg)]))
+            case .wait(let tabId, let selector, let text, let timeoutSecs):
+                let matched = try await engine.wait(tabId: tabId, selector: selector, text: text, timeoutSecs: timeoutSecs)
+                return .success(.object(["matched": .bool(matched)]))
+            case .back(let tabId):
+                let msg = try await engine.back(tabId: tabId)
+                return .success(.object(["message": .string(msg)]))
+            case .reload(let tabId):
+                let msg = try await engine.reload(tabId: tabId)
+                return .success(.object(["message": .string(msg)]))
+            case .logs(let tabId, let clear):
+                let entries = try await engine.logs(tabId: tabId, clear: clear)
+                return .success(try JSONValue.fromEncodable(entries))
             case .closeTab(let tabId):
                 let tab = try await engine.closeTab(tabId: tabId)
                 return .success(try JSONValue.fromEncodable(tab))
@@ -779,11 +980,19 @@ public struct McpDispatcher: Sendable {
 
         case "browser_snapshot":
             let tabId = try requireString(args, "tabId")
-            let snap = try await engine.snapshot(tabId: tabId)
+            let selector = args["selector"]?.stringValue
+            let maxElements = args["max_elements"]?.intValue.map(Int.init)
+            let snap = try await engine.snapshot(tabId: tabId, selector: selector, maxElements: maxElements)
             return .text(formatCompactTree(snap))
 
         case "browser_click":
             let tabId = try requireString(args, "tabId")
+            if args["x"] != nil || args["y"] != nil {
+                let x = try requireDouble(args, "x")
+                let y = try requireDouble(args, "y")
+                let msg = try await engine.clickXY(tabId: tabId, x: x, y: y)
+                return .text(msg)
+            }
             let ref = try requireString(args, "ref")
             let epoch = try requireUInt64(args, "epoch")
             let res = try await engine.click(tabId: tabId, ref: ref, epoch: epoch)
@@ -811,7 +1020,8 @@ public struct McpDispatcher: Sendable {
         case "browser_screenshot":
             let tabId = try requireString(args, "tabId")
             let path = args["path"]?.stringValue
-            let res = try await engine.screenshot(tabId: tabId, path: path)
+            let annotate = args["annotate"]?.boolValue ?? false
+            let res = try await engine.screenshot(tabId: tabId, path: path, annotate: annotate)
             var blocks: [McpContentBlock] = [
                 .image(base64Data: res.base64Data, mimeType: res.mimeType),
             ]
@@ -819,6 +1029,56 @@ public struct McpDispatcher: Sendable {
                 blocks.append(.text("Saved screenshot to \(savedPath)"))
             }
             return McpCallToolResult(content: blocks)
+
+        case "browser_press":
+            let tabId = try requireString(args, "tabId")
+            let key = try requireString(args, "key")
+            let msg = try await engine.press(tabId: tabId, key: key)
+            return .text(msg)
+
+        case "browser_wait":
+            let tabId = try requireString(args, "tabId")
+            let selector = args["selector"]?.stringValue
+            let text = args["text"]?.stringValue
+            guard (selector != nil && !(selector?.isEmpty ?? true)) || (text != nil && !(text?.isEmpty ?? true)) else {
+                throw ToolParamError.missingOrInvalid("selector/text", expected: "at least one of 'selector' or 'text'")
+            }
+            let timeout = args["timeout"]?.doubleValue ?? args["timeoutSecs"]?.doubleValue ?? 10.0
+            let matched = try await engine.wait(tabId: tabId, selector: selector, text: text, timeoutSecs: timeout)
+            if matched {
+                return .text("Wait condition matched on \(tabId)")
+            } else {
+                return .text("Timed out waiting for condition on \(tabId)", isError: true)
+            }
+
+        case "browser_back":
+            let tabId = try requireString(args, "tabId")
+            let msg = try await engine.back(tabId: tabId)
+            return .text(msg)
+
+        case "browser_reload":
+            let tabId = try requireString(args, "tabId")
+            let msg = try await engine.reload(tabId: tabId)
+            return .text(msg)
+
+        case "browser_logs":
+            let tabId = try requireString(args, "tabId")
+            let clear = args["clear"]?.boolValue ?? false
+            let entries = try await engine.logs(tabId: tabId, clear: clear)
+            if entries.isEmpty {
+                return .text("No diagnostic logs.")
+            }
+            let lines = entries.map { entry -> String in
+                var parts = ["[\(entry.kind.rawValue)]", entry.message]
+                if let status = entry.status {
+                    parts.append("(status \(status))")
+                }
+                if let url = entry.url, !url.isEmpty {
+                    parts.append("— \(url)")
+                }
+                return parts.joined(separator: " ")
+            }
+            return .text(lines.joined(separator: "\n"))
 
         case "browser_close":
             let tabId = try requireString(args, "tabId")
@@ -846,6 +1106,13 @@ public struct McpDispatcher: Sendable {
     private func requireUInt64(_ args: [String: JSONValue], _ key: String) throws -> UInt64 {
         guard let val = args[key]?.uint64Value else {
             throw ToolParamError.missingOrInvalid(key, expected: "non-negative integer")
+        }
+        return val
+    }
+
+    private func requireDouble(_ args: [String: JSONValue], _ key: String) throws -> Double {
+        guard let val = args[key]?.doubleValue, val.isFinite else {
+            throw ToolParamError.missingOrInvalid(key, expected: "finite number")
         }
         return val
     }

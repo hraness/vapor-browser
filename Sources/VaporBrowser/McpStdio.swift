@@ -12,11 +12,16 @@ enum McpStdio {
     /// via `POST <daemonURL>/mcp`.
     static func runDaemonProxy(daemonURL: String) async {
         let baseURL = daemonURL.hasSuffix("/") ? String(daemonURL.dropLast()) : daemonURL
+        let daemonBase = baseURL.hasSuffix("/mcp") ? String(baseURL.dropLast(4)) : baseURL
         let mcpEndpoint = baseURL.hasSuffix("/mcp") ? baseURL : "\(baseURL)/mcp"
         guard let url = URL(string: mcpEndpoint) else {
             logStderr("Invalid daemon URL: '\(daemonURL)'")
             return
         }
+
+        await Task.detached {
+            ensureLocalDaemonRunning(daemonURL: daemonBase)
+        }.value
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 60

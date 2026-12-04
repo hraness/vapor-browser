@@ -45,7 +45,7 @@ public struct AgentConfigOutput: Codable, Equatable, Sendable {
 /// Generates ready-to-use MCP configuration snippets for all major coding agents.
 public enum AgentConfigGenerator {
     public static let defaultBinaryPath = "vapor-browser"
-    public static let defaultDaemonURL = "http://127.0.0.1:17777"
+    public static let defaultDaemonURL = "http://127.0.0.1:7846"
 
     /// Generates an MCP configuration snippet for a specific coding agent target.
     public static func generate(
@@ -248,7 +248,7 @@ public enum AgentConfigGenerator {
                 configPath: "mcp.json",
                 format: "json",
                 snippet: snippet,
-                cliCommand: "rex forward 17777:127.0.0.1:17777",
+                cliCommand: "rex forward 7846:127.0.0.1:7846",
                 notes: "Use stdio locally, or Streamable HTTP (\(mcpURL)) from remote/Linux agents forwarded via rex forward."
             )
         }
