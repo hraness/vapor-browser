@@ -1,5 +1,8 @@
 import AppKit
 import Foundation
+#if canImport(Sparkle)
+import Sparkle
+#endif
 import VaporBrowserCore
 import WebKit
 
@@ -23,6 +26,7 @@ private func printHelp() {
       mcp [--url <url>] [--standalone]      Run stdio MCP server (proxies to daemon or runs in-process)
       login <profile> [--url <https://...>] Open a visible WebKit window for interactive sign-in / 2FA
       skill                                 Print concise agent skill instructions (SKILL.md)
+      check-updates                         Show version and Sparkle automatic update feed status
       mcp-config [--agent <name>] [--binary <path>] [--url <url>] [--json]
                                             Print ready-to-paste MCP config for coding agents
                                             Agents: claude, codex, antigravity, opencode, cursor,
@@ -183,6 +187,22 @@ private func runServe(args: [String]) -> Int32 {
     app.setActivationPolicy(.accessory)
     installStandardMenus()
 
+    #if canImport(Sparkle)
+    var sparkleUpdaterController: SPUStandardUpdaterController?
+    if Bundle.main.bundleURL.pathExtension == "app",
+       Bundle.main.bundleIdentifier != nil
+    {
+        let controller = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: nil,
+            userDriverDelegate: nil
+        )
+        sparkleUpdaterController = controller
+        let feedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String ?? "(unset)"
+        logStderr("Sparkle automatic updater initialized (feed: \(feedURL)).")
+    }
+    #endif
+
     let reaperPolicy = TabReaperPolicy(maxTabs: maxTabs, idleTTLMs: idleTTLMs)
     let engine = WebKitEngine(reaperPolicy: reaperPolicy)
     engine.startReaper()
@@ -216,6 +236,9 @@ private func runServe(args: [String]) -> Int32 {
     }
 
     app.run()
+    #if canImport(Sparkle)
+    _ = sparkleUpdaterController
+    #endif
     return 0
 }
 
@@ -1242,6 +1265,18 @@ case "mcp-config":
 
 case "skill":
     print(VaporSkillDocument.markdown)
+    exit(0)
+
+case "check-updates":
+    let feedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
+        ?? "https://github.com/hraness/vapor-browser/releases/latest/download/appcast.xml"
+    print("vapor-browser v\(appVersion) (build \(VaporBrowserVersion.buildNumber))")
+    print("Appcast feed: \(feedURL)")
+    if Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil {
+        print("Automatic updates: enabled via Sparkle 2 when running VaporBrowser.app in daemon mode (`vapor-browser serve`).")
+    } else {
+        print("Automatic updates: install VaporBrowser.app to enable Sparkle 2 background updates in daemon mode (`vapor-browser serve`).")
+    }
     exit(0)
 
 case "help":

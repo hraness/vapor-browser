@@ -9,17 +9,22 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version override (e.g. 0.2.0; defaults to VaporBrowserVersion.current)'
+        description: 'Version override (e.g. 0.2.1; defaults to VaporBrowserVersion.current)'
         required: false
         default: ''
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   plan:
     name: Plan Release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_release: ${{ steps.gate.outputs.should_release }}
       version: ${{ steps.gate.outputs.version }}
@@ -68,127 +73,12 @@ jobs:
     name: Build, Sign & Release macOS App Bundle
     needs: plan
     if: needs.plan.outputs.should_release == 'true'
-    runs-on: macos-15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build release binary
-        run: swift build -c release
-
-      - name: Import Developer ID certificate (optional)
-        id: signing
-        env:
-          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
-          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
-        run: |
-          if [[ -z "$APPLE_DEVELOPER_ID_P12_BASE64" || -z "$APPLE_DEVELOPER_ID_P12_PASSWORD" ]]; then
-            echo "Developer ID signing secrets not configured; using ad-hoc signing."
-            echo "identity=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          KEYCHAIN_PATH="$RUNNER_TEMP/release-signing.keychain-db"
-          KEYCHAIN_PASS="$(uuidgen)"
-          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
-
-          printf '%s' "$APPLE_DEVELOPER_ID_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" \
-            -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" \
-            -A -t cert -f pkcs12 \
-            -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          rm -f "$CERT_PATH"
-
-          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | { grep "Developer ID Application" || true; } | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
-          if [[ -z "$IDENTITY" ]]; then
-            echo "::warning::No Developer ID Application identity found in imported certificate; falling back to ad-hoc signing."
-          else
-            echo "Detected signing identity: $IDENTITY"
-          fi
-          echo "identity=${IDENTITY}" >> "$GITHUB_OUTPUT"
-
-      - name: Assemble and sign VaporBrowser.app
-        env:
-          APPLE_DEVELOPER_ID: ${{ steps.signing.outputs.identity }}
-        run: |
-          chmod +x scripts/bundle-app.sh
-          ./scripts/bundle-app.sh \
-            --binary .build/release/vapor-browser \
-            --out dist \
-            --version "${{ needs.plan.outputs.version }}"
-
-      - name: Archive VaporBrowser.app
-        run: |
-          ARCHIVE="dist/VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip"
-          ditto -c -k --keepParent dist/VaporBrowser.app "$ARCHIVE"
-
-      - name: Notarize and staple (optional)
-        if: steps.signing.outputs.identity != ''
-        env:
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [[ -z "$APPLE_NOTARY_KEY_ID" || -z "$APPLE_NOTARY_KEY_P8" ]]; then
-            echo "Apple notarization secrets not configured; skipping notarization."
-            exit 0
-          fi
-          ARCHIVE="dist/VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip"
-          AUTH_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
-          printf '%s\n' "$APPLE_NOTARY_KEY_P8" > "$AUTH_KEY_PATH"
-          chmod 600 "$AUTH_KEY_PATH"
-
-          if [[ -n "$APPLE_NOTARY_ISSUER_ID" ]]; then
-            xcrun notarytool submit "$ARCHIVE" \
-              --key "$AUTH_KEY_PATH" \
-              --key-id "$APPLE_NOTARY_KEY_ID" \
-              --issuer "$APPLE_NOTARY_ISSUER_ID" \
-              --wait
-          else
-            xcrun notarytool submit "$ARCHIVE" \
-              --key "$AUTH_KEY_PATH" \
-              --key-id "$APPLE_NOTARY_KEY_ID" \
-              --wait
-          fi
-
-          xcrun stapler staple dist/VaporBrowser.app
-          rm -f "$ARCHIVE"
-          ditto -c -k --keepParent dist/VaporBrowser.app "$ARCHIVE"
-
-      - name: Clean up signing keychain and notary key
-        if: always()
-        run: |
-          KEYCHAIN_PATH="$RUNNER_TEMP/release-signing.keychain-db"
-          if [[ -f "$KEYCHAIN_PATH" ]]; then
-            security delete-keychain "$KEYCHAIN_PATH" || true
-          fi
-          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8"
-
-      - name: Generate SHA256SUMS
-        run: |
-          cd dist
-          shasum -a 256 "VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip" > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: VaporBrowser-${{ needs.plan.outputs.version }}-macos
-          path: |
-            dist/VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip
-            dist/SHA256SUMS
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.plan.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          generate_release_notes: true
-          files: |
-            dist/VaporBrowser-${{ needs.plan.outputs.version }}-macos.zip
-            dist/SHA256SUMS
+    uses: hraness/.github/.github/workflows/macos-swiftpm-release.yml@main
+    with:
+      app_name: VaporBrowser
+      bundle_script: scripts/bundle-app.sh
+      version: ${{ needs.plan.outputs.version }}
+      build_number: "2"
+      enable_sparkle: true
+      create_dmg: false
+    secrets: inherit

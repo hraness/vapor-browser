@@ -2,32 +2,50 @@
 
 import PackageDescription
 
+var packageDependencies: [Package.Dependency] = []
+var packageProducts: [Product] = [
+    .library(
+        name: "VaporBrowserCore",
+        targets: ["VaporBrowserCore"]
+    ),
+]
+var packageTargets: [Target] = [
+    .target(
+        name: "VaporBrowserCore"
+    ),
+    .testTarget(
+        name: "VaporBrowserCoreTests",
+        dependencies: ["VaporBrowserCore"]
+    ),
+]
+
+#if os(macOS)
+packageDependencies.append(
+    .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.6.4")
+)
+packageProducts.append(
+    .executable(
+        name: "vapor-browser",
+        targets: ["VaporBrowser"]
+    )
+)
+packageTargets.append(
+    .executableTarget(
+        name: "VaporBrowser",
+        dependencies: [
+            "VaporBrowserCore",
+            .product(name: "Sparkle", package: "Sparkle"),
+        ]
+    )
+)
+#endif
+
 let package = Package(
     name: "vapor-browser",
     platforms: [
         .macOS(.v14),
     ],
-    products: [
-        .library(
-            name: "VaporBrowserCore",
-            targets: ["VaporBrowserCore"]
-        ),
-        .executable(
-            name: "vapor-browser",
-            targets: ["VaporBrowser"]
-        ),
-    ],
-    targets: [
-        .target(
-            name: "VaporBrowserCore"
-        ),
-        .executableTarget(
-            name: "VaporBrowser",
-            dependencies: ["VaporBrowserCore"]
-        ),
-        .testTarget(
-            name: "VaporBrowserCoreTests",
-            dependencies: ["VaporBrowserCore"]
-        ),
-    ]
+    products: packageProducts,
+    dependencies: packageDependencies,
+    targets: packageTargets
 )
