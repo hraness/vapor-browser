@@ -59,10 +59,8 @@ jobs:
           key: ${{ runner.os }}-swift-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-swift-
-      - name: Build (warnings-as-errors)
-        run: swift build -Xswiftc -warnings-as-errors
-      - name: Test (warnings-as-errors)
-        run: swift test -Xswiftc -warnings-as-errors
+      - name: Build & test (warnings-as-errors) + enforce budgets
+        run: bash scripts/check-budgets.sh
 
   formal-tla:
     name: Formal (TLA+ model check & trace validation)

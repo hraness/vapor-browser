@@ -1,0 +1,12 @@
+{
+  "description": "Code-enforced test-time budget for hraness/vapor-browser Swift tests.",
+  "ratchetHeadroomRatio": 0.2,
+  "budgets": {
+    "swift_test_ms": {
+      "max": 15000,
+      "unit": "ms",
+      "goal": 4000,
+      "note": "Warm swift test --skip-build wall-clock duration on macOS CI."
+    }
+  }
+}
