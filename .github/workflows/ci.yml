@@ -17,8 +17,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect changed scopes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      swift: ${{ steps.filter.outputs.swift }}
+      tla: ${{ steps.filter.outputs.tla }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "swift=true" >> "$GITHUB_OUTPUT"
+            echo "tla=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          DIFF="$(git diff --name-only "$BASE" "$HEAD")"
+          echo "$DIFF" | grep -Eq '^(Sources/|Tests/|Package\.(swift|resolved)|scripts/|\.github/workflows/ci\.yml)' && echo "swift=true" >> "$GITHUB_OUTPUT" || echo "swift=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(specs/|Sources/|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
+
   macos:
     name: macOS (Swift build & test)
+    needs: changes
+    if: needs.changes.outputs.swift == 'true'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -39,6 +66,8 @@ jobs:
 
   formal-tla:
     name: Formal (TLA+ model check & trace validation)
+    needs: changes
+    if: needs.changes.outputs.tla == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
