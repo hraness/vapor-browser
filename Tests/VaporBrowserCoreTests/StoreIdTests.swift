@@ -61,5 +61,21 @@ final class StoreIdTests: XCTestCase {
                 }
             }
         }
+
+        // Reserved ephemeral profile names must be rejected with reservedProfileName.
+        let reservedNames = ["ephemeral", "EPHEMERAL", "  ephemeral  ", "ephemeral:tab_1", "Ephemeral:custom"]
+        for reserved in reservedNames {
+            XCTAssertTrue(StoreId.isEphemeralProfile(reserved), "Expected isEphemeralProfile=true for '\(reserved)'")
+            XCTAssertThrowsError(try StoreId.normalizeProfile(reserved), "Expected rejection for '\(reserved)'") { error in
+                guard case StoreIdError.reservedProfileName = error else {
+                    XCTFail("Expected StoreIdError.reservedProfileName, got \(error)")
+                    return
+                }
+            }
+        }
+
+        XCTAssertFalse(StoreId.isEphemeralProfile("default"))
+        XCTAssertFalse(StoreId.isEphemeralProfile("work"))
+        XCTAssertFalse(StoreId.isEphemeralProfile("ephemeral_work"))
     }
 }

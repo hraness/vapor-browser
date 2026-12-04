@@ -9,9 +9,10 @@ Prefer the `vapor-browser` CLI over raw MCP in terminal coding agents (Claude Co
 
 ## Core Loop
 
-1. **Open / navigate** (profiles isolate cookies & storage: `default`, `work`, `staging`, `claude:<id>`):
+1. **Open / navigate** (profiles isolate cookies & storage: `default`, `work`, `staging`, `claude:<id>`; add `--ephemeral` for a non-persistent clean-room tab):
    ```bash
    vapor-browser open https://example.com --profile work
+   vapor-browser open https://example.com --ephemeral
    vapor-browser navigate <tabId> https://example.com/dashboard
    vapor-browser back <tabId>      # or: vapor-browser reload <tabId>
    ```
@@ -48,6 +49,11 @@ Never type credentials or bypass CAPTCHAs—open the native WebKit window for th
 vapor-browser login <profile> --url https://example.com/login
 vapor-browser show <tabId>   # reveal an existing tab; --hide to conceal
 ```
+
+## Daemon & Packaging
+- Installed via `./scripts/install.sh` as `~/Applications/VaporBrowser.app` (`town.vapor.browser`) with `~/.local/bin/vapor-browser` symlinked to its executable (keeps `WKWebsiteDataStore`, Passkeys, and AutoFill stable).
+- Manage the background macOS `LaunchAgent`: `vapor-browser service install | status | uninstall`.
+- Tune tab lifecycle manually: `vapor-browser serve --max-tabs 16 --idle-ttl 30m` (idle reaper, LRU tab cap, and macOS memory-pressure eviction).
 
 ## Tips
 - Reuse open tabs with `vapor-browser tabs [--profile <name>]`; clean up with `vapor-browser close <tabId>`.

@@ -3,7 +3,7 @@ import Foundation
 import VaporBrowserCore
 import WebKit
 
-private let appVersion = "0.1.0"
+private let appVersion = VaporBrowserVersion.current
 private let defaultDaemonURL = ProcessInfo.processInfo.environment["VAPOR_BROWSER_URL"]
     ?? "http://\(VaporHttpServer.defaultHost):\(VaporHttpServer.defaultPort)"
 
@@ -17,7 +17,9 @@ private func printHelp() {
       vapor-browser <command> [options]
 
     DAEMON & MCP COMMANDS:
-      serve [--listen host:port]            Start the background WKWebView daemon (default: 127.0.0.1:7846)
+      serve [--listen host:port] [--max-tabs <N>] [--idle-ttl <dur>]
+                                            Start the background WKWebView daemon (default: 127.0.0.1:7846, 16 tabs, 30m idle TTL)
+      service <install|uninstall|status>    Manage the macOS LaunchAgent (town.vapor.browser)
       mcp [--url <url>] [--standalone]      Run stdio MCP server (proxies to daemon or runs in-process)
       login <profile> [--url <https://...>] Open a visible WebKit window for interactive sign-in / 2FA
       skill                                 Print concise agent skill instructions (SKILL.md)
@@ -30,7 +32,8 @@ private func printHelp() {
       health                                Check daemon health
       profiles                              List known profiles and WKWebsiteDataStore UUIDs
       tabs [--profile <name>]               List open tabs
-      open [url] [--profile <name>]         Open a new tab (default: about:blank, profile: default)
+      open [url] [--profile <name> | --ephemeral]
+                                            Open a new tab (default: about:blank, profile: default)
       navigate <tabId> <url>                Navigate an open tab (increments snapshot epoch)
       snapshot <tabId> [--selector <css>] [--max-elements <N>] [--out <file>] [--json]
                                             Capture compact interactive element tree (@e1, @e2, ...)
@@ -159,11 +162,32 @@ private func runServe(args: [String]) -> Int32 {
         return 2
     }
 
+    let maxTabs: Int
+    if let rawMaxTabs = flagValue("--max-tabs", in: args) {
+        guard let parsedMax = Int(rawMaxTabs), parsedMax >= 1 else {
+            logStderr("Invalid --max-tabs value '\(rawMaxTabs)' (expected integer >= 1).")
+            return 2
+        }
+        maxTabs = parsedMax
+    } else {
+        maxTabs = TabReaperPolicy.defaultMaxTabs
+    }
+
+    let rawIdleTTL = flagValue("--idle-ttl", in: args) ?? "30m"
+    guard let idleTTLMs = TabReaperPolicy.parseDurationMs(rawIdleTTL) else {
+        logStderr("Invalid --idle-ttl value '\(rawIdleTTL)'. Expected duration like '30m', '2h', '60s', or '0' to disable.")
+        return 2
+    }
+
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     installStandardMenus()
 
-    let engine = WebKitEngine()
+    let reaperPolicy = TabReaperPolicy(maxTabs: maxTabs, idleTTLMs: idleTTLMs)
+    let engine = WebKitEngine(reaperPolicy: reaperPolicy)
+    engine.startReaper()
+    engine.startMemoryPressureMonitor()
+
     let dispatcher = McpDispatcher(engine: engine)
     let server = VaporHttpServer(
         host: parsed.host,
@@ -177,6 +201,7 @@ private func runServe(args: [String]) -> Int32 {
     do {
         try server.start()
     } catch {
+        engine.stopBackgroundMonitors()
         logStderr("Failed to start HTTP server: \(error.localizedDescription)")
         return 1
     }
@@ -185,6 +210,7 @@ private func runServe(args: [String]) -> Int32 {
         logStderr("Shutting down vapor-browser daemon...")
         server.stop()
         DispatchQueue.main.async {
+            engine.stopBackgroundMonitors()
             NSApp.terminate(nil)
         }
     }
@@ -233,6 +259,11 @@ private func runLogin(args: [String]) -> Int32 {
     }
 
     let storeId = StoreId.uuid(for: profile)
+    let profileIndex = ProfileIndexStore(fileURL: ProfileIndexStore.defaultFileURL())
+    try? profileIndex.record(
+        profile: profile,
+        nowMs: UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+    )
     logStderr("Opening interactive WebKit login window for profile '\(profile)' (storeId: \(storeId.uuidString))")
     logStderr("Close the window when sign-in is complete; cookies & session state persist automatically.")
 
@@ -624,7 +655,15 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
         let pos = positionalArgs(in: args, valueFlags: ["--url", "--profile"])
         let url = pos.first ?? "about:blank"
         let profile = flagValue("--profile", in: args)
-        return executeRPC(daemonURL: base, command: .openTab(url: url, profile: profile))
+        let isEphemeral = hasFlag(["--ephemeral"], in: args)
+        if isEphemeral, let profile, !profile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            logStderr("Error: Cannot specify both '--ephemeral' and '--profile' ('\(profile)'); they are mutually exclusive.")
+            return 2
+        }
+        return executeRPC(
+            daemonURL: base,
+            command: .openTab(url: url, profile: profile, ephemeral: isEphemeral ? true : nil)
+        )
 
     case "navigate":
         let pos = positionalArgs(in: args, valueFlags: ["--url"])
@@ -934,6 +973,228 @@ private func executeRPC(daemonURL: String, command: DaemonCommand) -> Int32 {
     }
 }
 
+// MARK: - LaunchAgent Service Management (service install | uninstall | status)
+
+private func runLaunchctl(_ arguments: [String]) -> (status: Int32, stdout: String, stderr: String) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    process.arguments = arguments
+
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = errPipe
+
+    do {
+        try process.run()
+    } catch {
+        return (-1, "", error.localizedDescription)
+    }
+
+    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+
+    return (
+        process.terminationStatus,
+        String(decoding: outData, as: UTF8.self),
+        String(decoding: errData, as: UTF8.self)
+    )
+}
+
+private func resolveServiceBinaryPath(explicit: String?) -> String {
+    if let explicit {
+        let expanded = (explicit as NSString).expandingTildeInPath
+        if expanded.hasPrefix("/") {
+            return URL(fileURLWithPath: expanded).standardizedFileURL.path
+        }
+        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(expanded)
+            .standardizedFileURL.path
+    }
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    let candidates = [
+        "/Applications/VaporBrowser.app/Contents/MacOS/vapor-browser",
+        "\(home)/Applications/VaporBrowser.app/Contents/MacOS/vapor-browser",
+        "\(home)/.local/bin/vapor-browser",
+    ]
+    for path in candidates where fm.isExecutableFile(atPath: path) {
+        return path
+    }
+    return resolveCurrentExecutableURL().path
+}
+
+private func runService(args: [String]) -> Int32 {
+    guard let action = args.first else {
+        logStderr("Usage: vapor-browser service <install|uninstall|status> [options]")
+        return 2
+    }
+    let actionArgs = Array(args.dropFirst())
+    let uid = getuid()
+    let domain = "gui/\(uid)"
+    let serviceTarget = "\(domain)/\(LaunchAgentConfig.label)"
+    let plistURL = LaunchAgentConfig.defaultPlistURL()
+    let logURL = LaunchAgentConfig.defaultLogURL()
+
+    switch action {
+    case "install":
+        let explicitBinary = flagValue("--binary", in: actionArgs)
+        let rawListen = flagValue("--listen", in: actionArgs)
+            ?? "\(VaporHttpServer.defaultHost):\(VaporHttpServer.defaultPort)"
+        guard let parsedListen = parseListenAddress(rawListen) else {
+            logStderr("Invalid --listen address '\(rawListen)'. Expected host:port (e.g. 127.0.0.1:7846).")
+            return 2
+        }
+        let normalizedListen = "\(parsedListen.host):\(parsedListen.port)"
+
+        let maxTabs: Int
+        if let rawMaxTabs = flagValue("--max-tabs", in: actionArgs) {
+            guard let parsedMax = Int(rawMaxTabs), parsedMax >= 1 else {
+                logStderr("Invalid --max-tabs value '\(rawMaxTabs)' (expected integer >= 1).")
+                return 2
+            }
+            maxTabs = parsedMax
+        } else {
+            maxTabs = TabReaperPolicy.defaultMaxTabs
+        }
+
+        let idleTTL = flagValue("--idle-ttl", in: actionArgs) ?? "30m"
+        guard TabReaperPolicy.parseDurationMs(idleTTL) != nil else {
+            logStderr("Invalid --idle-ttl value '\(idleTTL)'. Expected duration like '30m', '2h', '60s', or '0'.")
+            return 2
+        }
+
+        let candidateBinary = resolveServiceBinaryPath(explicit: explicitBinary)
+        let validatedBinary: String
+        switch LaunchAgentConfig.validateBinaryPath(candidateBinary, allowBuildDir: explicitBinary != nil) {
+        case .success(let path):
+            validatedBinary = path
+        case .failure(let error):
+            logStderr("Error: \(error.localizedDescription)")
+            return 2
+        }
+
+        guard FileManager.default.isExecutableFile(atPath: validatedBinary) else {
+            logStderr("Error: Binary path '\(validatedBinary)' does not exist or is not executable.")
+            return 2
+        }
+
+        let printRes = runLaunchctl(["print", serviceTarget])
+        let healthBase = "http://\(normalizedListen)"
+        if printRes.status != 0 && isDaemonHealthy(baseURL: healthBase, timeoutSeconds: 0.5) {
+            logStderr(
+                "Warning: A manual vapor-browser daemon is already responding at \(healthBase)/health while LaunchAgent '\(LaunchAgentConfig.label)' is not loaded. Stop the manual daemon first so launchd does not crash-loop on EADDRINUSE."
+            )
+        }
+
+        let plistXML = LaunchAgentConfig.renderPlistXML(
+            binaryPath: validatedBinary,
+            listen: normalizedListen,
+            maxTabs: maxTabs,
+            idleTTL: idleTTL,
+            logPath: logURL.path
+        )
+
+        do {
+            try FileManager.default.createDirectory(
+                at: logURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try writeFileAtomically(Data(plistXML.utf8), toPath: plistURL.path)
+        } catch {
+            logStderr("Failed to write LaunchAgent plist to '\(plistURL.path)': \(error.localizedDescription)")
+            return 1
+        }
+
+        // Unload any previous instance before bootstrapping the updated plist.
+        _ = runLaunchctl(["bootout", serviceTarget])
+
+        let bootstrapRes = runLaunchctl(["bootstrap", domain, plistURL.path])
+        if bootstrapRes.status != 0 {
+            let detail = bootstrapRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = bootstrapRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = !detail.isEmpty ? detail : fallback
+            logStderr("launchctl bootstrap failed (exit \(bootstrapRes.status)): \(msg)")
+            return 1
+        }
+
+        print("Installed and loaded LaunchAgent '\(LaunchAgentConfig.label)'")
+        print("  Plist:    \(plistURL.path)")
+        print("  Binary:   \(validatedBinary)")
+        print("  Listen:   \(normalizedListen)")
+        print("  Max tabs: \(maxTabs)")
+        print("  Idle TTL: \(idleTTL)")
+        print("  Log:      \(logURL.path)")
+        return 0
+
+    case "uninstall":
+        _ = runLaunchctl(["bootout", serviceTarget])
+        let fm = FileManager.default
+        if fm.fileExists(atPath: plistURL.path) {
+            do {
+                try fm.removeItem(at: plistURL)
+            } catch {
+                logStderr("Failed to remove LaunchAgent plist '\(plistURL.path)': \(error.localizedDescription)")
+                return 1
+            }
+            print("Uninstalled LaunchAgent '\(LaunchAgentConfig.label)' and removed \(plistURL.path)")
+        } else {
+            print("LaunchAgent '\(LaunchAgentConfig.label)' is not installed (no plist at \(plistURL.path))")
+        }
+        return 0
+
+    case "status":
+        let daemonURL = flagValue("--url", in: actionArgs) ?? defaultDaemonURL
+        let base = daemonURL.hasSuffix("/") ? String(daemonURL.dropLast()) : daemonURL
+        let plistExists = FileManager.default.fileExists(atPath: plistURL.path)
+        let printRes = runLaunchctl(["print", serviceTarget])
+        let loaded = printRes.status == 0
+
+        var pidLine: String?
+        var stateLine: String?
+        if loaded {
+            for rawLine in printRes.stdout.components(separatedBy: "\n") {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if pidLine == nil, trimmed.hasPrefix("pid = ") {
+                    pidLine = String(trimmed.dropFirst("pid = ".count))
+                } else if stateLine == nil, trimmed.hasPrefix("state = ") {
+                    stateLine = String(trimmed.dropFirst("state = ".count))
+                }
+            }
+        }
+
+        let healthStatus: String
+        switch sendHTTPRequest(urlString: "\(base)/health", method: "GET", timeoutSeconds: 1.5) {
+        case .success((let code, let data)) where code == 200:
+            let body = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            healthStatus = "ok (\(base)/health -> \(body))"
+        case .success((let code, _)):
+            healthStatus = "HTTP \(code) (\(base)/health)"
+        case .failure:
+            healthStatus = "unreachable (\(base)/health)"
+        }
+
+        print("Label:       \(LaunchAgentConfig.label)")
+        print("Plist:       \(plistExists ? "installed" : "missing") (\(plistURL.path))")
+        if loaded {
+            var details: [String] = []
+            if let stateLine { details.append("state=\(stateLine)") }
+            if let pidLine { details.append("pid=\(pidLine)") }
+            let suffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
+            print("LaunchAgent: loaded\(suffix)")
+        } else {
+            print("LaunchAgent: not loaded")
+        }
+        print("Health:      \(healthStatus)")
+        return 0
+
+    default:
+        logStderr("Unknown service subcommand '\(action)'. Expected: install, uninstall, or status.")
+        return 2
+    }
+}
+
 // MARK: - Main Entry Point
 
 let rawArgs = Array(CommandLine.arguments.dropFirst())
@@ -954,6 +1215,9 @@ let subArgs = Array(rawArgs.dropFirst())
 switch subcommand {
 case "serve":
     exit(runServe(args: subArgs))
+
+case "service":
+    exit(runService(args: subArgs))
 
 case "login":
     exit(runLogin(args: subArgs))
