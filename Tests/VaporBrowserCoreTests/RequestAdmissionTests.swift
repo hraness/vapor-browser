@@ -25,7 +25,32 @@ final class RequestAdmissionTests: XCTestCase {
         XCTAssertEqual(decision(local, headers: ["host": "127.0.0.1:7846", "content-type": "application/json"]), .allow)
         XCTAssertEqual(decision(local, headers: ["host": "localhost:7846"]), .allow)
         XCTAssertEqual(decision(local, headers: ["host": "[::1]:7846"]), .allow)
-        XCTAssertEqual(decision(local, method: "GET", path: "/health", headers: [:]), .allow)
+    }
+
+    func testMissingOrMalformedHostIsRefused() {
+        XCTAssertEqual(status(decision(local, method: "GET", path: "/health", headers: [:])), 400)
+        XCTAssertEqual(status(decision(local, headers: ["host": ""])), 400)
+        for host in [
+            "127.0.0.1:7846.evil.example", "127.0.0.1:evil.example", "localhost:x@evil.example",
+            "[::1]evil.example", "[localhost]", "localhost:", "localhost:70000000", " localhost",
+            "evil.example/127.0.0.1", "127.0.0.1:78 46",
+        ] {
+            XCTAssertEqual(status(decision(local, headers: ["host": host])), 400, "Host \(host) must be rejected as malformed")
+        }
+    }
+
+    func testHostsABrowserCouldSendForOtherNamesAreRefused() {
+        for host in ["0.0.0.0:7846", "2130706433", "0x7f000001", "[::ffff:127.0.0.1]:7846", "127.0.0.2", "a.localhost"] {
+            XCTAssertEqual(status(decision(local, headers: ["host": host])), 403, "Host \(host) must not be served")
+        }
+    }
+
+    func testOnlyRealWebOriginsCanBeAllowed() {
+        XCTAssertEqual(
+            RequestAdmission.invalidOrigins(in: ["null", "*", "localhost:6274", "file://", "http://ok.example:8080", "https://ok.example/"]),
+            ["*", "file://", "localhost:6274", "null"]
+        )
+        XCTAssertEqual(RequestAdmission.invalidOrigins(in: []), [])
     }
 
     // MARK: - Web pages
@@ -87,6 +112,7 @@ final class RequestAdmissionTests: XCTestCase {
     func testUnexpectedHostIsRefused() {
         XCTAssertEqual(status(decision(local, headers: ["host": "evil.example:7846"])), 403)
         XCTAssertEqual(status(decision(local, headers: ["host": "127.0.0.1.evil.example"])), 403)
+        XCTAssertEqual(status(decision(local, headers: ["host": "sub.localhost:7846"])), 403)
         XCTAssertEqual(status(decision(local, headers: ["host": "localhost.evil.example:7846"])), 403)
     }
 
@@ -112,6 +138,7 @@ final class RequestAdmissionTests: XCTestCase {
         XCTAssertEqual(status(decision(admission, path: "/mcp", headers: host)), 401)
         XCTAssertEqual(status(decision(admission, method: "GET", path: "/profiles", headers: host)), 401)
         XCTAssertEqual(decision(admission, method: "GET", path: "/health?probe=1", headers: host), .allow)
+        XCTAssertEqual(status(decision(admission, method: "POST", path: "/health", headers: host)), 401)
 
         let wrong = host.merging(["authorization": "Bearer s3cre"]) { $1 }
         XCTAssertEqual(status(decision(admission, headers: wrong)), 401)
@@ -121,11 +148,6 @@ final class RequestAdmissionTests: XCTestCase {
         XCTAssertEqual(decision(admission, headers: right), .allow)
     }
 
-    func testBlankTokenMeansNoToken() {
-        let admission = RequestAdmission(listenHost: "127.0.0.1", authToken: "  \n")
-        XCTAssertNil(admission.authToken)
-        XCTAssertEqual(decision(admission, headers: ["host": "127.0.0.1:7846"]), .allow)
-    }
 
     func testOriginIsRefusedEvenWithAValidToken() {
         let admission = RequestAdmission(listenHost: "127.0.0.1", authToken: "s3cret")

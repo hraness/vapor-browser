@@ -928,8 +928,9 @@ public final class WebKitEngine: BrowserEngine {
             countsByProfile[tab.profile, default: 0] += 1
         }
         // `allDataStoreIdentifiers` replies on WebKit's main run loop, which exists only after WebKit
-        // has been initialized. A daemon that has not opened a tab yet would segfault here.
-        _ = WKWebsiteDataStore.default()
+        // has been initialized. A daemon that has not opened a tab yet would segfault here. A
+        // non-persistent store initializes WebKit without creating a default store on disk.
+        _ = WKWebsiteDataStore.nonPersistent()
         let persistedIdentifiers = await WKWebsiteDataStore.allDataStoreIdentifiers
         let persistedSet = Set(persistedIdentifiers)
 

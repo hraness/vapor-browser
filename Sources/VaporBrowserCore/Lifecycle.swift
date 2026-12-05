@@ -339,7 +339,8 @@ public struct LaunchAgentConfig: Equatable, Sendable {
         listen: String = "127.0.0.1:7846",
         maxTabs: Int = TabReaperPolicy.defaultMaxTabs,
         idleTTL: String = "30m",
-        logPath: String
+        logPath: String,
+        extraArguments: [String] = []
     ) -> String {
         let args = [
             binaryPath,
@@ -350,7 +351,7 @@ public struct LaunchAgentConfig: Equatable, Sendable {
             String(max(1, maxTabs)),
             "--idle-ttl",
             idleTTL,
-        ]
+        ] + extraArguments
         let renderedArgs = args
             .map { "        <string>\(xmlEscape($0))</string>" }
             .joined(separator: "\n")

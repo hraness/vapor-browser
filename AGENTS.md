@@ -21,7 +21,9 @@
 
 - Every HTTP request passes `RequestAdmission` (`Sources/VaporBrowserCore/RequestAdmission.swift`) before a route runs. A request can operate a signed-in profile, so the daemon refuses any `Origin` it was not told to allow, refuses preflights, refuses a `Host` it does not listen on, and sends no CORS headers by default.
 - Never add a wildcard `Access-Control-Allow-Origin`, and never add a route that bypasses `admit(_:)`. A new client that runs in a web page needs an explicit `--allow-origin`, not a looser default.
-- Cover any change to the rules in `Tests/VaporBrowserCoreTests/RequestAdmissionTests.swift`.
+- The decision is made from `HTTPRequestHead` alone, before the body is read. Keep the parser strict: a duplicate or malformed `Host`, `Origin` or `Authorization` is an error, never a guess.
+- Mistakes fail closed. A missing or empty token, an invalid origin, or a non-loopback listener without a token stops the daemon from starting.
+- Cover any change to the rules in `Tests/VaporBrowserCoreTests/RequestAdmissionTests.swift` and `HTTPRequestHeadTests.swift`.
 
 ## Handoff journey
 

@@ -28,8 +28,8 @@ public struct RequestAdmission: Sendable, Equatable {
         allowedOrigins: Set<String> = [],
         authToken: String? = nil
     ) {
-        self.listenHost = Self.normalizeHost(listenHost)
-        self.allowedHosts = Set(allowedHosts.map(Self.normalizeHost))
+        self.listenHost = Self.normalizeConfiguredHost(listenHost)
+        self.allowedHosts = Set(allowedHosts.map(Self.normalizeConfiguredHost))
         self.allowedOrigins = Set(allowedOrigins.map(Self.normalizeOrigin))
         let trimmed = authToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.authToken = (trimmed?.isEmpty ?? true) ? nil : trimmed
@@ -45,15 +45,16 @@ public struct RequestAdmission: Sendable, Equatable {
     /// - Parameter headers: header names lowercased, as the daemon's parser stores them.
     public func evaluate(method: String, path: String, headers: [String: String]) -> Decision {
         // 1. A `Host` we do not answer to means the name was pointed at us by someone else.
-        if let rawHost = headers["host"], !rawHost.isEmpty {
-            let host = Self.normalizeHost(rawHost)
-            guard Self.loopbackHosts.contains(host) || host == listenHost || allowedHosts.contains(host) else {
-                return .deny(
-                    status: 403,
-                    reason: "Forbidden",
-                    message: "Host '\(rawHost)' is not served by this daemon. Start it with --allow-host to accept it."
-                )
-            }
+        //    Every HTTP/1.1 client sends one; a request without it is not from a client we serve.
+        guard let rawHost = headers["host"], let host = Self.parseHostHeader(rawHost) else {
+            return .deny(status: 400, reason: "Bad Request", message: "Missing or malformed Host header.")
+        }
+        guard Self.loopbackHosts.contains(host) || host == listenHost || allowedHosts.contains(host) else {
+            return .deny(
+                status: 403,
+                reason: "Forbidden",
+                message: "Host '\(rawHost)' is not served by this daemon. Start it with --allow-host to accept it."
+            )
         }
 
         // 2. Browsers attach `Origin` to every cross-origin request that can have an effect.
@@ -103,23 +104,63 @@ public struct RequestAdmission: Sendable, Equatable {
 
     // MARK: - Normalization
 
-    /// Lowercases and strips the port and IPv6 brackets: `LocalHost:7846` → `localhost`, `[::1]:7846` → `::1`.
-    static func normalizeHost(_ raw: String) -> String {
-        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if host.hasPrefix("[") {
-            if let close = host.firstIndex(of: "]") {
-                host = String(host[host.index(after: host.startIndex)..<close])
+    /// Parses a `Host` header value strictly and returns the lowercased host without its port:
+    /// `LocalHost:7846` → `localhost`, `[::1]:7846` → `::1`. Returns nil for anything that is not
+    /// `name`, `name:port`, `[v6]` or `[v6]:port`, so `127.0.0.1:7846.evil.example` or
+    /// `localhost:x@evil.example` can never be read as loopback.
+    static func parseHostHeader(_ raw: String) -> String? {
+        let value = raw.lowercased()
+        guard !value.isEmpty, value == value.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+
+        var host: Substring
+        var port: Substring?
+        if value.hasPrefix("[") {
+            guard let close = value.firstIndex(of: "]") else { return nil }
+            host = value[value.index(after: value.startIndex)..<close]
+            let rest = value[value.index(after: close)...]
+            if !rest.isEmpty {
+                guard rest.hasPrefix(":") else { return nil }
+                port = rest.dropFirst()
             }
-            return host
+            guard !host.isEmpty, host.contains(":"),
+                  host.allSatisfy({ $0.isHexDigit || $0 == ":" || $0 == "." })
+            else { return nil }
+        } else {
+            let pieces = value.split(separator: ":", omittingEmptySubsequences: false)
+            guard pieces.count <= 2 else { return nil }
+            host = pieces[0]
+            port = pieces.count == 2 ? pieces[1] : nil
+            if host.hasSuffix(".") { host = host.dropLast() }
+            guard !host.isEmpty,
+                  host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") })
+            else { return nil }
         }
-        // A bare IPv6 literal has more than one colon and no port to strip.
-        if host.filter({ $0 == ":" }).count == 1, let colon = host.lastIndex(of: ":") {
-            host = String(host[..<colon])
+        if let port {
+            guard !port.isEmpty, port.count <= 5, port.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         }
-        if host.hasSuffix(".") {
-            host.removeLast()
-        }
+        return String(host)
+    }
+
+    /// Normalizes a host the operator typed (`--listen`, `--allow-host`): the strict form when it
+    /// parses, otherwise lowercased as given so a bare IPv6 literal still compares equal to itself.
+    static func normalizeConfiguredHost(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = parseHostHeader(trimmed) { return parsed }
+        var host = trimmed.lowercased()
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
         return host
+    }
+
+    /// Entries of `--allow-origin` that must be refused at startup: `null` (every sandboxed frame
+    /// and `data:` page has that origin), `*`, and anything that is not `http(s)://host[:port]`.
+    public static func invalidOrigins(in origins: Set<String>) -> [String] {
+        origins.filter { raw in
+            let origin = normalizeOrigin(raw)
+            for scheme in ["http://", "https://"] where origin.hasPrefix(scheme) {
+                return parseHostHeader(String(origin.dropFirst(scheme.count))) == nil
+            }
+            return true
+        }.sorted()
     }
 
     static func normalizeOrigin(_ raw: String) -> String {
