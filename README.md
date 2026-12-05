@@ -34,7 +34,7 @@
   <img alt="A Vapor Browser window on a two-step verification page. The footer reads: Enter the code from your authenticator, then choose Return to agent. It names the profile (work) and the site, and has Cancel and Return to agent buttons." src="docs/images/handoff-two-factor.png" width="860" />
 </p>
 
-Free. Apple silicon Macs, macOS 14 or later. Works with [Vapor](https://github.com/hraness/vapor) or on its own, with any agent that can run a command or speak MCP.
+Free. Apple silicon Macs, macOS 14 or later. It comes inside [Vapor for Mac](https://github.com/hraness/vapor-mac) and also installs on its own, with any agent that can run a command or speak MCP.
 
 ## What it does
 
@@ -180,7 +180,7 @@ On the other machine, give MCP clients `http://<tailscale-ip>:7846/mcp` with the
 
 ## Commands
 
-Every command is also an MCP tool, over stdio (`vapor-browser mcp`) and Streamable HTTP (`POST /mcp`).
+The commands that act on a page are also MCP tools, over stdio (`vapor-browser mcp`) and Streamable HTTP (`POST /mcp`). The MCP Tool column shows which.
 
 | CLI Subcommand | MCP Tool | Description | Key Flags / Parameters |
 | --- | --- | --- | --- |
