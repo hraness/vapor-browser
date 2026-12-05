@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_ICNS="${1:-$REPO_ROOT/Resources/AppIcon.icns}"
+MARK_SVG="$REPO_ROOT/Resources/VaporMark.svg"
+PREVIEW_DIR="${VAPOR_ICON_PREVIEW_DIR:-}"
 
 TMP_DIR="$(mktemp -d /tmp/vapor-icon.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -13,7 +15,7 @@ mkdir -p "$ICONSET_DIR" "$(dirname "$OUT_ICNS")"
 
 echo "==> Rendering macOS AppIcon.iconset via CoreGraphics..."
 
-swift - "$ICONSET_DIR" <<'SWIFT'
+swift - "$ICONSET_DIR" "$MARK_SVG" <<'SWIFT'
 import AppKit
 import CoreGraphics
 import Foundation
@@ -21,6 +23,102 @@ import ImageIO
 import UniformTypeIdentifiers
 
 let outDir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+
+// The brand asset uses only absolute move/cubic/close commands. Decode those
+// exact coordinates instead of approximating the Euler ribbons with new curves.
+func brandPath(_ data: String) -> CGPath {
+    let expression = try! NSRegularExpression(pattern: "[MCZ]|-?[0-9]+(?:\\.[0-9]+)?")
+    let range = NSRange(data.startIndex..., in: data)
+    let tokens = expression.matches(in: data, range: range).map {
+        String(data[Range($0.range, in: data)!])
+    }
+    let path = CGMutablePath()
+    var index = 0
+    func number() -> CGFloat {
+        defer { index += 1 }
+        return CGFloat(Double(tokens[index])!)
+    }
+    while index < tokens.count {
+        let command = tokens[index]
+        index += 1
+        switch command {
+        case "M":
+            path.move(to: CGPoint(x: number(), y: number()))
+        case "C":
+            let first = CGPoint(x: number(), y: number())
+            let second = CGPoint(x: number(), y: number())
+            let end = CGPoint(x: number(), y: number())
+            path.addCurve(to: end, control1: first, control2: second)
+        case "Z":
+            path.closeSubpath()
+        default:
+            fatalError("Unsupported canonical mark command: \(command)")
+        }
+    }
+    return path
+}
+
+final class BrandAsset: NSObject, XMLParserDelegate {
+    var depth = 0
+    var paths: [CGPath] = []
+    var maskPaths: [String] = []
+    var visiblePaths: [String] = []
+    var maskStroke: CGFloat = 0
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String,
+                namespaceURI: String?, qualifiedName: String?, attributes: [String: String]) {
+        depth += 1
+        guard elementName == "path", let data = attributes["d"] else { return }
+        if depth == 2 {
+            visiblePaths.append(data)
+            paths.append(brandPath(data))
+        } else {
+            maskPaths.append(data)
+            let width = CGFloat(Double(attributes["stroke-width"]!)!)
+            precondition(maskStroke == 0 || maskStroke == width, "Brand masks must agree")
+            maskStroke = width
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String,
+                namespaceURI: String?, qualifiedName: String?) {
+        depth -= 1
+    }
+}
+
+let brand = BrandAsset()
+let parser = XMLParser(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))!
+parser.delegate = brand
+precondition(parser.parse(), "Cannot parse canonical Vapor mark")
+precondition(brand.paths.count == 3 && brand.maskPaths.count == 2)
+precondition(brand.maskPaths.allSatisfy { $0 == brand.visiblePaths[0] })
+
+func drawBrand(in context: CGContext, pixelSize: Int, center: CGPoint, colorSpace: CGColorSpace) {
+    let mark = CGContext(data: nil, width: pixelSize, height: pixelSize,
+                         bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    let scale = CGFloat(pixelSize) * 0.0064
+    mark.translateBy(x: center.x - 50 * scale, y: center.y + 50 * scale)
+    mark.scaleBy(x: scale, y: -scale) // SVG coordinates grow downwards.
+    mark.setFillColor(color(0xF2F2F0))
+    for path in brand.paths.dropFirst() {
+        mark.addPath(path)
+        mark.fillPath()
+    }
+    // Preserve the SVG's two identical knockout masks, including their rounded
+    // clearance, on a separate transparent layer so globe detail is unaffected.
+    mark.setBlendMode(.clear)
+    mark.setLineWidth(brand.maskStroke)
+    mark.setLineJoin(.round)
+    mark.setLineCap(.round)
+    mark.addPath(brand.paths[0])
+    mark.drawPath(using: .fillStroke)
+    mark.setBlendMode(.normal)
+    mark.addPath(brand.paths[0])
+    mark.fillPath()
+    let size = CGFloat(pixelSize)
+    context.draw(mark.makeImage()!, in: CGRect(x: 0, y: 0, width: size, height: size))
+}
 
 func makeSquirclePath(in rect: CGRect, radius: CGFloat) -> CGPath {
     // Smooth continuous-curvature rounded rect matching macOS Big Sur+ squircle proportions.
@@ -92,7 +190,7 @@ func renderIcon(pixelSize: Int) -> CGImage {
     let cornerRadius = tileRect.width * 0.225
     let squircle = makeSquirclePath(in: tileRect, radius: cornerRadius)
 
-    // 1. Subtle outer drop shadow + matte obsidian base (#18191c)
+    // 1. The main Vapor icon's matte charcoal plate and standard canvas margin.
     ctx.saveGState()
     ctx.setShadow(
         offset: CGSize(width: 0, height: -s * 0.018),
@@ -100,19 +198,19 @@ func renderIcon(pixelSize: Int) -> CGImage {
         color: CGColor(colorSpace: cs, components: [0, 0, 0, 0.42])
     )
     ctx.addPath(squircle)
-    ctx.setFillColor(color(0x18191C))
+    ctx.setFillColor(color(0x141414))
     ctx.fillPath()
     ctx.restoreGState()
 
-    // 2. Clip to squircle and paint subtle obsidian vertical depth gradient
+    // 2. Match the canonical Vapor plate's restrained charcoal depth.
     ctx.saveGState()
     ctx.addPath(squircle)
     ctx.clip()
 
     let bgGrad = CGGradient(
         colorsSpace: cs,
-        colors: [color(0x222429), color(0x18191C), color(0x131417)] as CFArray,
-        locations: [0.0, 0.48, 1.0]
+        colors: [color(0x1C1C1C), color(0x0D0D0D)] as CFArray,
+        locations: [0.0, 1.0]
     )!
     ctx.drawLinearGradient(
         bgGrad,
@@ -121,119 +219,47 @@ func renderIcon(pixelSize: Int) -> CGImage {
         options: []
     )
 
-    // Subtle warm terracotta radial ambient glow behind the upper-right focal dot
     let cx = tileRect.midX
     let cy = tileRect.midY
-    let globeR = tileRect.width * 0.285
-    let dotCenter = CGPoint(x: cx + globeR * 0.72, y: cy + globeR * 0.72)
+    let globeR = s * 0.28
+    let strokeW = max(0.8, s * 0.017)
 
-    let glowGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [color(0xE85D2A, alpha: 0.22), color(0xE85D2A, alpha: 0.0)] as CFArray,
-        locations: [0.0, 1.0]
-    )!
-    ctx.drawRadialGradient(
-        glowGrad,
-        startCenter: dotCenter,
-        startRadius: 0,
-        endCenter: dotCenter,
-        endRadius: tileRect.width * 0.42,
-        options: []
-    )
-
-    // 3. Crisp browser/globe reticle geometry (#f0f0f2)
-    let strokeW = max(1.0, s * 0.025)
-    let fineStrokeW = max(0.85, s * 0.017)
-
-    // Outer globe ring
-    ctx.setStrokeColor(color(0xF0F0F2, alpha: 0.90))
+    // 3. A quiet terracotta globe distinguishes Browser without competing with
+    // the family mark. At small Dock sizes only its outer silhouette remains.
+    ctx.setStrokeColor(color(0xE85D2A, alpha: 0.88))
     ctx.setLineWidth(strokeW)
     ctx.strokeEllipse(in: CGRect(x: cx - globeR, y: cy - globeR, width: globeR * 2, height: globeR * 2))
 
-    // Meridian ellipse (only draw internal grid cleanly at >= 32px so 16px stays crisp)
-    if pixelSize >= 32 {
-        ctx.setStrokeColor(color(0xF0F0F2, alpha: 0.34))
-        ctx.setLineWidth(fineStrokeW)
-        let meridianW = globeR * 0.98
+    if pixelSize >= 64 {
+        ctx.saveGState()
+        // Leave the central mark and its negative space free of globe wires.
+        ctx.addRect(tileRect)
+        let clearR = s * 0.225
+        ctx.addEllipse(in: CGRect(x: cx - clearR, y: cy - clearR, width: clearR * 2, height: clearR * 2))
+        ctx.clip(using: .evenOdd)
+        ctx.setStrokeColor(color(0xE85D2A, alpha: 0.32))
+        ctx.setLineWidth(max(0.75, s * 0.010))
+        let meridianW = globeR * 0.94
         ctx.strokeEllipse(in: CGRect(x: cx - meridianW * 0.5, y: cy - globeR, width: meridianW, height: globeR * 2))
-
-        // Equator horizontal line
         ctx.beginPath()
         ctx.move(to: CGPoint(x: cx - globeR, y: cy))
         ctx.addLine(to: CGPoint(x: cx + globeR, y: cy))
         ctx.strokePath()
+        ctx.restoreGState()
     }
 
-    // Cardinal reticle ticks extending outside the globe ring
-    let tickInner = globeR + strokeW * 1.15
-    let tickOuter = globeR + tileRect.width * 0.075
-    ctx.setStrokeColor(color(0xF0F0F2, alpha: 0.50))
-    ctx.setLineWidth(fineStrokeW)
-    ctx.setLineCap(.round)
-
-    let cardinals: [(CGFloat, CGFloat)] = [(0, 1), (0, -1), (1, 0), (-1, 0)]
-    for (dx, dy) in cardinals {
-        ctx.beginPath()
-        ctx.move(to: CGPoint(x: cx + dx * tickInner, y: cy + dy * tickInner))
-        ctx.addLine(to: CGPoint(x: cx + dx * tickOuter, y: cy + dy * tickOuter))
-        ctx.strokePath()
-    }
-
-    // 4. Warm terracotta (#e85d2a) dynamic vapor wave sweeping across the globe
-    let wavePath = CGMutablePath()
-    let wStart = CGPoint(x: cx - globeR * 0.88, y: cy - globeR * 0.24)
-    let wMid1 = CGPoint(x: cx - globeR * 0.30, y: cy - globeR * 0.62)
-    let wMid2 = CGPoint(x: cx + globeR * 0.24, y: cy + globeR * 0.52)
-    let wEnd = CGPoint(x: cx + globeR * 0.86, y: cy + globeR * 0.14)
-    wavePath.move(to: wStart)
-    wavePath.addCurve(to: wEnd, control1: wMid1, control2: wMid2)
-
-    ctx.saveGState()
-    ctx.setShadow(
-        offset: .zero,
-        blur: s * 0.025,
-        color: color(0xE85D2A, alpha: 0.55)
-    )
-    ctx.addPath(wavePath)
-    ctx.setStrokeColor(color(0xE85D2A, alpha: 1.0))
-    ctx.setLineWidth(max(1.4, s * 0.036))
-    ctx.setLineCap(.round)
-    ctx.strokePath()
-    ctx.restoreGState()
-
-    // 5. Focal terracotta status dot at upper-right orbit
-    let dotR = max(1.6, tileRect.width * 0.064)
-    ctx.saveGState()
-    ctx.setShadow(
-        offset: .zero,
-        blur: s * 0.024,
-        color: color(0xE85D2A, alpha: 0.70)
-    )
-    ctx.setFillColor(color(0xE85D2A, alpha: 1.0))
-    ctx.fillEllipse(in: CGRect(x: dotCenter.x - dotR, y: dotCenter.y - dotR, width: dotR * 2, height: dotR * 2))
-    ctx.restoreGState()
-
-    // Inner specular highlight on the dot
-    if pixelSize >= 64 {
-        let hiR = dotR * 0.34
-        ctx.setFillColor(color(0xFFFFFF, alpha: 0.45))
-        ctx.fillEllipse(in: CGRect(
-            x: dotCenter.x - dotR * 0.36 - hiR * 0.5,
-            y: dotCenter.y + dotR * 0.30 - hiR * 0.5,
-            width: hiR * 2,
-            height: hiR * 2
-        ))
-    }
+    // 4. Exact canonical Euler/clothoid ribbons, in the main app's ivory ink.
+    drawBrand(in: ctx, pixelSize: pixelSize, center: CGPoint(x: cx, y: cy), colorSpace: cs)
 
     ctx.restoreGState() // end squircle clip
 
-    // 6. Crisp subtle #ffffff@12% inner rim around the squircle
-    let rimInset = max(0.5, s * 0.004)
+    // 5. The same fine ivory rim as the main app, not a second focal accent.
+    let rimInset = s * 0.002
     let rimRect = tileRect.insetBy(dx: rimInset, dy: rimInset)
     let rimPath = makeSquirclePath(in: rimRect, radius: max(1, cornerRadius - rimInset))
     ctx.addPath(rimPath)
-    ctx.setStrokeColor(color(0xFFFFFF, alpha: 0.12))
-    ctx.setLineWidth(max(1.0, s * 0.008))
+    ctx.setStrokeColor(color(0xF2F2F0, alpha: 0.14))
+    ctx.setLineWidth(max(0.5, s * 0.004))
     ctx.strokePath()
 
     return ctx.makeImage()!
@@ -270,4 +296,9 @@ SWIFT
 
 echo "==> Packing $OUT_ICNS via iconutil..."
 iconutil -c icns "$ICONSET_DIR" -o "$OUT_ICNS"
+if [[ -n "$PREVIEW_DIR" ]]; then
+    mkdir -p "$PREVIEW_DIR"
+    cp "$ICONSET_DIR/"*.png "$PREVIEW_DIR/"
+    echo "==> Saved icon size previews to $PREVIEW_DIR"
+fi
 echo "==> Generated $OUT_ICNS ($(wc -c < "$OUT_ICNS" | tr -d ' ') bytes)"

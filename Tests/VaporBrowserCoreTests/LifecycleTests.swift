@@ -6,8 +6,8 @@ final class LifecycleTests: XCTestCase {
     // MARK: - Version
 
     func testCentralizedVersionConstant() {
-        XCTAssertEqual(VaporBrowserVersion.current, "0.3.1")
-        XCTAssertEqual(VaporBrowserVersion.buildNumber, "4")
+        XCTAssertEqual(VaporBrowserVersion.current, "0.3.2")
+        XCTAssertEqual(VaporBrowserVersion.buildNumber, "5")
     }
 
     // MARK: - TabReaperPolicy
