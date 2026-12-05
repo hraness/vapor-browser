@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import VaporBrowserCore
+import VaporBrowserUI
 import WebKit
 
 /// Errors raised by the live macOS `WKWebView` engine.

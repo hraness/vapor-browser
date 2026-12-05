@@ -30,10 +30,17 @@ packageProducts.append(
     )
 )
 packageTargets.append(
+    .target(name: "VaporBrowserUI")
+)
+packageTargets.append(
+    .testTarget(name: "VaporBrowserUITests", dependencies: ["VaporBrowserUI"])
+)
+packageTargets.append(
     .executableTarget(
         name: "VaporBrowser",
         dependencies: [
             "VaporBrowserCore",
+            "VaporBrowserUI",
             .product(name: "Sparkle", package: "Sparkle"),
         ]
     )

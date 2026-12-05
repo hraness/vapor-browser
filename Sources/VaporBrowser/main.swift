@@ -4,6 +4,7 @@ import Foundation
 import Sparkle
 #endif
 import VaporBrowserCore
+import VaporBrowserUI
 import WebKit
 
 private let appVersion = VaporBrowserVersion.current
