@@ -207,4 +207,4 @@ python3 docs/diagrams/generate.py
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[FSL-1.1-MIT](LICENSE) (Functional Source License, MIT future license). You may use, modify, and redistribute Vapor Browser for any purpose other than a competing commercial product or service. Each release becomes available under MIT two years after it ships.
