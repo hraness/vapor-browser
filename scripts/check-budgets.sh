@@ -4,8 +4,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Pre-build with warnings-as-errors so swift_test_ms measures warm test execution, not compilation.
-swift build --package-path "$ROOT_DIR" --build-tests -Xswiftc -warnings-as-errors
+# Compile and discover with the test driver before measuring warm execution.
+# `swift build --build-tests` leaves SwiftPM's test plan/discovery cold on some
+# toolchains; listing builds the same strict targets without running test cases.
+swift test --package-path "$ROOT_DIR" -Xswiftc -warnings-as-errors list > /dev/null
 
 START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 # Match the build flags so SwiftPM reuses its warm plan rather than planning
