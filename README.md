@@ -150,7 +150,7 @@ It keeps at most 16 tabs open (the least recently used closes first), closes tab
 
 ### Who can call it
 
-A request to the service can act as you on the sites in its profiles, so it is strict about who sends one:
+A request to the service can act as you on the sites in its profiles, so it is strict about who sends one. These rules are in 0.4.3 and later; a service that was already running before an update keeps the old version until `vapor-browser service install`, or until you log out and back in.
 
 - **Web pages cannot.** Any request with an `Origin` header is refused before its body is read, preflights are refused, and no CORS headers are sent. A page open in Safari or Chrome on the same Mac cannot operate your profiles. `--allow-origin http://localhost:6274` admits one specific origin if you need a browser-based MCP client.
 - **Rebound hostnames cannot.** The `Host` header must be a loopback name, the `--listen` host, or a name passed with `--allow-host`.

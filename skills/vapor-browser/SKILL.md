@@ -43,7 +43,7 @@ vapor-browser screenshot <tabId> --annotate --out /tmp/page.png
 vapor-browser click <tabId> --xy 420 260
 ```
 
-## Human Handoff (SSO, 2FA, Passkeys, CAPTCHAs)
+## Human Handoff (SSO, 2FA, CAPTCHAs)
 Never type credentials or bypass CAPTCHAs—open the native WebKit window for the human.
 Whenever handing off a login, 2FA, CAPTCHA, or visual check to the human, **ALWAYS** pass `--message "<clear, specific 1-sentence instruction telling the human exactly what to do and what account to use>"` (and `--wait` on `show` when waiting for human completion):
 ```bash
