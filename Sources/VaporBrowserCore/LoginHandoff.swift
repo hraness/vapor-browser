@@ -29,29 +29,49 @@ public enum LoginHandoff {
         daemonURLFlag: String? = nil,
         defaultDaemonURL: String
     ) -> (pageURL: String, daemonURL: String) {
-        if let daemonURLFlag, !daemonURLFlag.isEmpty {
-            return (positionalURL ?? urlFlag ?? "about:blank", daemonURLFlag)
+        let pos = nonEmpty(positionalURL)
+        let flag = nonEmpty(urlFlag)
+        let explicitDaemon = nonEmpty(daemonURLFlag)
+        let fallbackDaemon = normalizeDaemonBaseURL(nonEmpty(defaultDaemonURL) ?? defaultDaemonURL)
+
+        if let explicitDaemon {
+            return (pos ?? flag ?? "about:blank", normalizeDaemonBaseURL(explicitDaemon))
         }
-        if let positionalURL, !positionalURL.isEmpty {
-            return (positionalURL, urlFlag ?? defaultDaemonURL)
+        if let pos {
+            return (pos, normalizeDaemonBaseURL(flag ?? fallbackDaemon))
         }
-        if let urlFlag, !urlFlag.isEmpty {
-            if isDaemonEndpoint(urlFlag) {
-                return ("about:blank", urlFlag)
+        if let flag {
+            if isDaemonEndpoint(flag) {
+                return ("about:blank", normalizeDaemonBaseURL(flag))
             }
-            return (urlFlag, defaultDaemonURL)
+            return (flag, fallbackDaemon)
         }
-        return ("about:blank", defaultDaemonURL)
+        return ("about:blank", fallbackDaemon)
     }
 
-    public static func isDaemonEndpoint(_ raw: String) -> Bool {
+    public static func normalizeDaemonBaseURL(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") {
             trimmed.removeLast()
         }
-        if trimmed.hasSuffix("/mcp") {
+        if trimmed.lowercased().hasSuffix("/mcp") {
             trimmed = String(trimmed.dropLast(4))
+            while trimmed.hasSuffix("/") {
+                trimmed.removeLast()
+            }
         }
+        return trimmed
+    }
+
+    private static func nonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public static func isDaemonEndpoint(_ raw: String) -> Bool {
+        let trimmed = normalizeDaemonBaseURL(raw)
         guard let url = URL(string: trimmed),
               url.scheme?.lowercased() == "http",
               let host = url.host, !host.isEmpty,

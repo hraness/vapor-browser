@@ -25,7 +25,7 @@ private func printHelp() {
                                             Start the background WKWebView daemon (default: 127.0.0.1:7846, 16 tabs, 30m idle TTL)
       service <install|uninstall|status>    Manage the macOS LaunchAgent (town.vapor.browser)
       mcp [--url <url>] [--standalone]      Run stdio MCP server (proxies to daemon or runs in-process)
-      login <profile> [url] [--message "..."]
+      login <profile> [url] [--daemon-url <url>] [--message "..."]
                                             Sign in through the persistent Browser host; Return to agent keeps the page open
       skill                                 Print concise agent skill instructions (SKILL.md)
       check-updates                         Show version and Sparkle automatic update feed status
@@ -249,7 +249,7 @@ private func runServe(args: [String]) -> Int32 {
 private func runLogin(args: [String]) -> Int32 {
     let pos = positionalArgs(in: args, valueFlags: ["--url", "--daemon-url", "--message"])
     guard let rawProfile = pos.first else {
-        logStderr("Usage: vapor-browser login <profile> [url] [--message \"...\"]")
+        logStderr("Usage: vapor-browser login <profile> [url] [--daemon-url <url>] [--message \"...\"]")
         return 2
     }
 
@@ -510,7 +510,7 @@ private func sendDaemonRPC(
     command: DaemonCommand,
     timeoutSeconds: TimeInterval = 30
 ) -> Result<DaemonResult, Error> {
-    let base = daemonURL.hasSuffix("/") ? String(daemonURL.dropLast()) : daemonURL
+    let base = LoginHandoff.normalizeDaemonBaseURL(daemonURL)
     ensureLocalDaemonRunning(daemonURL: base)
 
     let endpoint = "\(base)/rpc"
@@ -604,7 +604,7 @@ private func writeFileAtomically(_ data: Data, toPath path: String) throws {
 
 private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
     let daemonURL = flagValue("--url", in: args) ?? defaultDaemonURL
-    let base = daemonURL.hasSuffix("/") ? String(daemonURL.dropLast()) : daemonURL
+    let base = LoginHandoff.normalizeDaemonBaseURL(daemonURL)
 
     switch command {
     case "health":

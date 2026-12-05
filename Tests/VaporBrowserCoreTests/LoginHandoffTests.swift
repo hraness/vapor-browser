@@ -86,7 +86,16 @@ final class LoginHandoffTests: XCTestCase {
             defaultDaemonURL: def
         )
         XCTAssertEqual(daemonOnly.pageURL, "about:blank")
-        XCTAssertEqual(daemonOnly.daemonURL, "http://127.0.0.1:49175/mcp/")
+        XCTAssertEqual(daemonOnly.daemonURL, "http://127.0.0.1:49175")
+
+        let emptyInputs = LoginHandoff.resolveTargets(
+            positionalURL: "   ",
+            urlFlag: "",
+            daemonURLFlag: "http://127.0.0.1:49175/mcp",
+            defaultDaemonURL: def
+        )
+        XCTAssertEqual(emptyInputs.pageURL, "about:blank")
+        XCTAssertEqual(emptyInputs.daemonURL, "http://127.0.0.1:49175")
 
         let legacyPage = LoginHandoff.resolveTargets(
             positionalURL: nil,

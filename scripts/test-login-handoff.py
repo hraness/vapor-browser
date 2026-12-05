@@ -134,7 +134,16 @@ try:
     assert legacy.returncode == 0, (legacy.stdout, legacy.stderr)
     assert json.loads(legacy.stdout)["status"] == "done"
 
-    assert len(target_requests) == 6 and not default_requests
+    # Daemon URLs ending in /mcp/ normalize to /rpc without 404.
+    mcp_suffix = subprocess.run(
+        [str(binary), "login", "fixture-handoff", "https://example.invalid/login",
+         "--url", f"http://127.0.0.1:{port}/mcp/", "--message", "Complete synthetic verification"],
+        env=environment, capture_output=True, text=True, timeout=15,
+    )
+    assert mcp_suffix.returncode == 0, (mcp_suffix.stdout, mcp_suffix.stderr)
+    assert json.loads(mcp_suffix.stdout)["status"] == "done"
+
+    assert len(target_requests) == 8 and not default_requests
     print("PASS: explicit --url routes only to the private host; missing-daemon recovery, legacy --url page fallback, and done/cancelled results survive retry")
 finally:
     target.shutdown()
