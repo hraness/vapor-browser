@@ -1370,6 +1370,22 @@ case "skill":
     print(VaporSkillDocument.markdown)
     exit(0)
 
+case "render-marketing":
+    // Maintainer command: writes README and website screenshots from the real handoff UI.
+    guard let outputDir = subArgs.first(where: { !$0.hasPrefix("-") }) else {
+        logStderr("Usage: vapor-browser render-marketing <output-dir>")
+        exit(2)
+    }
+    do {
+        for path in try MarketingRenderer.renderAll(to: outputDir) {
+            print(path)
+        }
+        exit(0)
+    } catch {
+        logStderr("render-marketing failed: \(error)")
+        exit(1)
+    }
+
 case "check-updates":
     let feedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
         ?? "https://github.com/hraness/vapor-browser/releases/latest/download/appcast.xml"
