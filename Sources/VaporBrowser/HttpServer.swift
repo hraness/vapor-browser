@@ -16,6 +16,8 @@ struct HTTPResponse: Sendable {
     let reasonPhrase: String
     let contentType: String
     let body: Data
+    /// Set only for an origin the operator allowed with `--allow-origin`.
+    var corsOrigin: String?
 
     static func json(_ data: Data, status: Int = 200, reason: String = "OK") -> HTTPResponse {
         HTTPResponse(statusCode: status, reasonPhrase: reason, contentType: "application/json; charset=utf-8", body: data)
@@ -40,9 +42,12 @@ struct HTTPResponse: Sendable {
         head += "Content-Type: \(contentType)\r\n"
         head += "Content-Length: \(body.count)\r\n"
         head += "Cache-Control: no-store\r\n"
-        head += "Access-Control-Allow-Origin: *\r\n"
-        head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        head += "Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id\r\n"
+        if let corsOrigin {
+            head += "Access-Control-Allow-Origin: \(corsOrigin)\r\n"
+            head += "Vary: Origin\r\n"
+            head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            head += "Access-Control-Allow-Headers: Content-Type, Accept, Authorization, Mcp-Session-Id\r\n"
+        }
         head += "Connection: close\r\n"
         head += "\r\n"
         var data = Data(head.utf8)
@@ -65,6 +70,7 @@ final class VaporHttpServer: @unchecked Sendable {
     let port: UInt16
     private let dispatcher: McpDispatcher
     private let profilesProvider: (@Sendable () async -> JSONValue)?
+    private let admission: RequestAdmission
     private let queue = DispatchQueue(label: "vapor-browser.http-server", qos: .userInitiated)
     private var listener: NWListener?
 
@@ -72,12 +78,14 @@ final class VaporHttpServer: @unchecked Sendable {
         host: String = VaporHttpServer.defaultHost,
         port: UInt16 = VaporHttpServer.defaultPort,
         dispatcher: McpDispatcher,
-        profilesProvider: (@Sendable () async -> JSONValue)? = nil
+        profilesProvider: (@Sendable () async -> JSONValue)? = nil,
+        admission: RequestAdmission? = nil
     ) {
         self.host = host
         self.port = port
         self.dispatcher = dispatcher
         self.profilesProvider = profilesProvider
+        self.admission = admission ?? RequestAdmission(listenHost: host)
     }
 
     func start() throws {
@@ -104,6 +112,9 @@ final class VaporHttpServer: @unchecked Sendable {
                 logStderr("  GET  /health   — liveness check")
                 logStderr("  POST /mcp      — Streamable HTTP MCP (JSON-RPC 2.0)")
                 logStderr("  POST /rpc      — CLI & stdio bridge RPC")
+                if !self.admission.isLoopbackOnly, self.admission.authToken == nil {
+                    logStderr("WARNING: listening on \(self.host) without --auth-token. Anything that can reach this port can drive every signed-in profile.")
+                }
             case .failed(let error):
                 logStderr("HTTP listener failed on http://\(self.host):\(self.port): \(error.localizedDescription)")
                 Foundation.exit(1)
@@ -150,7 +161,7 @@ final class VaporHttpServer: @unchecked Sendable {
             switch Self.tryParseRequest(from: accumulated) {
             case .complete(let request):
                 Task {
-                    let response = await self.route(request)
+                    let response = await self.admit(request)
                     self.sendResponse(response, on: connection)
                 }
             case .incomplete:
@@ -176,6 +187,21 @@ final class VaporHttpServer: @unchecked Sendable {
         connection.send(content: payload, completion: .contentProcessed { _ in
             connection.cancel()
         })
+    }
+
+    // MARK: - Admission
+
+    /// Applies `RequestAdmission` before any route runs, so a web page or a rebound hostname never
+    /// reaches the dispatcher.
+    private func admit(_ request: HTTPRequest) async -> HTTPResponse {
+        switch admission.evaluate(method: request.method, path: request.path, headers: request.headers) {
+        case .deny(let status, let reason, let message):
+            return .error(status: status, reason: reason, message: message)
+        case .allow:
+            var response = await route(request)
+            response.corsOrigin = admission.corsOrigin(for: request.headers)
+            return response
+        }
     }
 
     // MARK: - Routing

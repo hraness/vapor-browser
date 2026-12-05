@@ -23,6 +23,10 @@ private func printHelp() {
     DAEMON & MCP COMMANDS:
       serve [--listen host:port] [--max-tabs <N>] [--idle-ttl <dur>]
                                             Start the background WKWebView daemon (default: 127.0.0.1:7846, 16 tabs, 30m idle TTL)
+            [--auth-token <token>]          Require "Authorization: Bearer <token>" (env: VAPOR_BROWSER_TOKEN);
+                                            set one whenever --listen is not a loopback address
+            [--allow-host <name,...>]       Extra Host names to answer to, e.g. a MagicDNS name
+            [--allow-origin <origin,...>]   Web origins allowed to call the daemon (default: none)
       service <install|uninstall|status>    Manage the macOS LaunchAgent (town.vapor.browser)
       mcp [--url <url>] [--standalone]      Run stdio MCP server (proxies to daemon or runs in-process)
       login <profile> [url] [--daemon-url <url>] [--message "..."]
@@ -62,6 +66,7 @@ private func printHelp() {
 
     GLOBAL OPTIONS:
       --url <http://host:port>              Daemon URL (env: VAPOR_BROWSER_URL, default: http://127.0.0.1:7846)
+      VAPOR_BROWSER_TOKEN                   Bearer token sent to a daemon started with --auth-token
       -h, --help                            Show this help message
       -v, --version                         Show version
     """
@@ -160,8 +165,9 @@ private func installShutdownSignals(_ handler: @escaping @Sendable () -> Void) {
 
 @MainActor
 private func runServe(args: [String]) -> Int32 {
+    let environment = ProcessInfo.processInfo.environment
     let rawListen = flagValue("--listen", in: args)
-        ?? ProcessInfo.processInfo.environment["VAPOR_BROWSER_URL"]
+        ?? environment["VAPOR_BROWSER_URL"]
         ?? "\(VaporHttpServer.defaultHost):\(VaporHttpServer.defaultPort)"
 
     guard let parsed = parseListenAddress(rawListen) else {
@@ -218,7 +224,17 @@ private func runServe(args: [String]) -> Int32 {
         dispatcher: dispatcher,
         profilesProvider: {
             await engine.profilesSummary()
-        }
+        },
+        admission: RequestAdmission(
+            listenHost: parsed.host,
+            allowedHosts: RequestAdmission.parseList(
+                flagValue("--allow-host", in: args) ?? environment["VAPOR_BROWSER_ALLOWED_HOSTS"]
+            ),
+            allowedOrigins: RequestAdmission.parseList(
+                flagValue("--allow-origin", in: args) ?? environment["VAPOR_BROWSER_ALLOWED_ORIGINS"]
+            ),
+            authToken: flagValue("--auth-token", in: args) ?? environment["VAPOR_BROWSER_TOKEN"]
+        )
     )
 
     do {
@@ -458,6 +474,13 @@ func ensureLocalDaemonRunning(daemonURL: String) {
 
 // MARK: - Daemon HTTP Client for Direct CLI Commands
 
+/// Bearer token for a daemon started with `--auth-token` (env: `VAPOR_BROWSER_TOKEN`).
+func daemonAuthToken() -> String? {
+    let token = ProcessInfo.processInfo.environment["VAPOR_BROWSER_TOKEN"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return (token?.isEmpty ?? true) ? nil : token
+}
+
 private func sendHTTPRequest(
     urlString: String,
     method: String,
@@ -472,6 +495,9 @@ private func sendHTTPRequest(
     request.httpMethod = method
     request.timeoutInterval = timeoutSeconds
     request.setValue("application/json", forHTTPHeaderField: "Accept")
+    if let token = daemonAuthToken() {
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
     if let body {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body

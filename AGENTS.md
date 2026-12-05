@@ -17,6 +17,12 @@
   swift test
   ```
 
+## Daemon request admission
+
+- Every HTTP request passes `RequestAdmission` (`Sources/VaporBrowserCore/RequestAdmission.swift`) before a route runs. A request can operate a signed-in profile, so the daemon refuses any `Origin` it was not told to allow, refuses preflights, refuses a `Host` it does not listen on, and sends no CORS headers by default.
+- Never add a wildcard `Access-Control-Allow-Origin`, and never add a route that bypasses `admit(_:)`. A new client that runs in a web page needs an explicit `--allow-origin`, not a looser default.
+- Cover any change to the rules in `Tests/VaporBrowserCoreTests/RequestAdmissionTests.swift`.
+
 ## Handoff journey
 
 - Use full Xcode (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`), since the standalone Command Line Tools omit XCTest.

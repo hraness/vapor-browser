@@ -2,6 +2,13 @@
 
 All notable changes to Vapor Browser will be documented in this file.
 
+## 0.4.2
+
+- **Web pages can no longer drive the daemon.** Earlier versions answered every request with `Access-Control-Allow-Origin: *` and checked nothing, so a page open in any browser on the same Mac could call `http://127.0.0.1:7846` and operate signed-in profiles. The daemon now refuses any request that carries an `Origin` header, refuses preflights, sends no CORS headers, and refuses a `Host` it does not listen on (DNS rebinding). CLI, stdio and MCP clients are unaffected. Update if you run 0.4.1 or earlier.
+- **`--auth-token` for daemons other machines can reach.** `vapor-browser serve --auth-token <token>` (or `VAPOR_BROWSER_TOKEN`) requires `Authorization: Bearer <token>` on every route except `GET /health`. The CLI and stdio proxy send `VAPOR_BROWSER_TOKEN` when it is set. The daemon warns at startup when it listens on a non-loopback address without a token.
+- **`--allow-host` and `--allow-origin`.** Name extra `Host` values to answer to (a MagicDNS name, for example) and, if you need one, a web origin that may call the daemon. Both default to none.
+- **Fixed a crash in `vapor-browser profiles`.** `GET /profiles` on a daemon that had not opened a tab yet crashed the daemon.
+
 ## 0.4.1
 
 - **Keep handoff pages open on return** — Choosing **Return to agent** (`⌘↩`) now resolves every pending handoff waiter while keeping the authenticated page window open, transitioning the footer to an inactive **Returned** badge with an explicit **Hide** (`Esc`) action.

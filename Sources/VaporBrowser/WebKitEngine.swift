@@ -927,6 +927,9 @@ public final class WebKitEngine: BrowserEngine {
         for tab in openTabs {
             countsByProfile[tab.profile, default: 0] += 1
         }
+        // `allDataStoreIdentifiers` replies on WebKit's main run loop, which exists only after WebKit
+        // has been initialized. A daemon that has not opened a tab yet would segfault here.
+        _ = WKWebsiteDataStore.default()
         let persistedIdentifiers = await WKWebsiteDataStore.allDataStoreIdentifiers
         let persistedSet = Set(persistedIdentifiers)
 
