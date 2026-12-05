@@ -50,10 +50,12 @@
 
 ## Daemon safety rules
 
-- Pages may only move a tab's main frame (links, `location`, `window.open`, `target="_blank"`) to `http:`/`https:` (and `about:blank`). `WebNavigationPolicy` in `Sources/VaporBrowserCore/DaemonPolicy.swift` decides; only loads the agent asks for (`open`, `navigate`) are exempt.
+- Pages may only move a tab's main frame (links, `location`, `window.open`, `target="_blank"`, server redirects) to `http:`/`https:` (and `about:blank`). `WebNavigationPolicy` in `Sources/VaporBrowserCore/DaemonPolicy.swift` decides. Exemptions: the navigation to the exact URL the agent asked for with `open`/`navigate` (not where it redirects), and back/forward/reload, including a page's `history.back()`: history holds only navigations that were allowed when they happened, so revisiting one cannot reach a new scheme.
 - The daemon never writes files a caller names. Screenshot `path` is saved by the client (`vapor-browser screenshot --out`, or the `vapor-browser mcp` bridge).
 - Tabs that are visible, minimized, or in an active handoff are never reaped or evicted. A memory *warning* only reclaims tabs idle past the idle TTL.
 - A person's Quit (⌘Q) hides windows; only signals, logout/restart and Sparkle's relaunch stop the daemon. The LaunchAgent uses `KeepAlive = true`.
+- A downloaded update installs when the daemon is idle (`UpdateInstallGate`: no visible or minimized window, no handoff, nothing in flight, no tab used for 5 minutes), retried every minute. Sparkle's relaunch is a no-argument LaunchServices start, which restarts the LaunchAgent (`kickstart -k`) when the running daemon reports another version, so launchd loads the new bundle even if KeepAlive respawned the old one first.
+- A timed-out `open` keeps its tab (with a `warning`) only if the page committed; a load that failed or never committed closes the tab.
 - Sparkle never runs in a copy bundled inside another app (for example `Vapor.app/Contents/Helpers/VaporBrowser.app`); the parent app updates it.
 
 ## Releases

@@ -33,9 +33,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Only a successful CI run for a push to main in this repository (never a fork PR whose
-    # branch happens to be named main).
+    # branch happens to be named main), or a manual run dispatched on main.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
@@ -81,13 +81,15 @@ jobs:
               echo "main moved from ${CI_HEAD_SHA} to ${MAIN_SHA}; the newer commit's CI run will release."
               SHOULD_RELEASE="false"
             fi
-            EXISTING_TAG="$(git ls-remote --tags origin "refs/tags/${TAG}")"
-            if [[ -n "${EXISTING_TAG}" ]]; then
-              echo "Tag ${TAG} already exists on origin; skipping release build."
-              SHOULD_RELEASE="false"
-            elif [[ "${SHOULD_RELEASE}" == "true" ]]; then
-              echo "Tag ${TAG} does not exist yet; releasing ${CI_HEAD_SHA}."
-            fi
+          fi
+
+          # Every trigger, manual ones included, releases a version at most once.
+          EXISTING_TAG="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+          if [[ -n "${EXISTING_TAG}" ]]; then
+            echo "Tag ${TAG} already exists on origin; skipping release build."
+            SHOULD_RELEASE="false"
+          elif [[ "${SHOULD_RELEASE}" == "true" ]]; then
+            echo "Tag ${TAG} does not exist yet; releasing ${CI_HEAD_SHA:-${MAIN_SHA}}."
           fi
 
           BUILD_NUM="$(sed -nE 's/^[[:space:]]*public[[:space:]]+static[[:space:]]+let[[:space:]]+buildNumber[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Sources/VaporBrowserCore/Lifecycle.swift | head -n 1)"
@@ -103,7 +105,7 @@ jobs:
     name: Build, Sign & Release macOS App Bundle
     needs: plan
     if: needs.plan.outputs.should_release == 'true'
-    uses: hraness/.github/.github/workflows/macos-swiftpm-release.yml@main
+    uses: hraness/.github/.github/workflows/macos-swiftpm-release.yml@663ac2727d14a67b649cc7c745a658ce632e0ef5 # main
     with:
       app_name: VaporBrowser
       bundle_script: scripts/bundle-app.sh

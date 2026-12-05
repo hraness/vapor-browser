@@ -45,18 +45,30 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
     private(set) var isLoading = false
     var onDiagnostic: ((DiagnosticEntry) -> Void)?
     var onURLChange: ((URL?) -> Void)?
-    /// Scheme of a load the agent asked for (`open`, `navigate`). Its first main-frame navigation
-    /// is exempt from `WebNavigationPolicy`, so the agent may still open `file:` or `data:` URLs.
-    private var pendingAgentScheme: String?
+    /// The exact URL of a load the agent asked for (`open`, `navigate`). The main-frame navigation
+    /// to that URL is exempt from `WebNavigationPolicy`, so the agent may still open `file:` or
+    /// `data:` URLs; a redirect or a page-started navigation elsewhere is not.
+    private var pendingAgentURL: URL?
+    /// Whether the main frame committed a document since the current load began. A load that
+    /// times out after committing has a usable page; one that never committed has nothing.
+    private(set) var didCommitSinceLoadBegan = false
 
     func beginNavigation() {
         isLoading = true
+        didCommitSinceLoadBegan = false
     }
 
-    /// Marks the next main-frame navigation to `url` as requested by the agent, not the page.
+    /// Marks the main-frame navigation to exactly `url` as requested by the agent, not the page.
     func beginAgentNavigation(to url: URL) {
         isLoading = true
-        pendingAgentScheme = url.scheme?.lowercased()
+        didCommitSinceLoadBegan = false
+        pendingAgentURL = url
+    }
+
+    private func isPendingAgentNavigation(_ url: URL?) -> Bool {
+        guard let pending = pendingAgentURL, let url else { return false }
+        return url.absoluteString == pending.absoluteString
+            || url.standardized.absoluteString == pending.standardized.absoluteString
     }
 
     func waitForLoad(urlDescription: String, timeoutSeconds: Double = 20.0) async throws {
@@ -71,6 +83,7 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
                 guard let self else { return }
                 if let pending = self.waiters.removeValue(forKey: waiterId) {
                     self.isLoading = false
+                    self.pendingAgentURL = nil
                     pending.resume(throwing: WebKitEngineError.navigationTimedOut(urlDescription))
                 }
             }
@@ -79,6 +92,7 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     func cancelAll(error: Error) {
         isLoading = false
+        pendingAgentURL = nil
         let current = waiters
         waiters.removeAll()
         for (_, cont) in current {
@@ -88,7 +102,7 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func completeAll(with result: Result<Void, Error>) {
         isLoading = false
-        pendingAgentScheme = nil
+        pendingAgentURL = nil
         let current = waiters
         waiters.removeAll()
         for (_, cont) in current {
@@ -114,13 +128,13 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
             return
         }
         let url = navigationAction.request.url
-        let scheme = url?.scheme?.lowercased()
-        if let pending = pendingAgentScheme, navigationAction.navigationType == .other, scheme == pending {
-            pendingAgentScheme = nil
+        if navigationAction.navigationType == .other, isPendingAgentNavigation(url) {
+            pendingAgentURL = nil
             decisionHandler(.allow)
             return
         }
-        // History entries only exist for navigations that were allowed when they happened.
+        // History entries only exist for navigations that were allowed when they happened, so
+        // back/forward (including a page's `history.back()`) and reload may revisit them.
         if navigationAction.navigationType == .backForward || navigationAction.navigationType == .reload {
             decisionHandler(.allow)
             return
@@ -138,6 +152,7 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        didCommitSinceLoadBegan = true
         onURLChange?(webView.url)
     }
 
@@ -595,14 +610,22 @@ public final class WebKitEngine: BrowserEngine {
         tabOrder.append(record.tabId)
 
         return try await withActiveTab(handle) {
+            var timeoutWarning: String?
             if targetURL.absoluteString != "about:blank" {
                 handle.delegate.beginAgentNavigation(to: targetURL)
                 handle.webView.load(URLRequest(url: targetURL))
                 do {
                     try await handle.delegate.waitForLoad(urlDescription: targetURL.absoluteString)
-                } catch WebKitEngineError.navigationTimedOut(let description) where keepOpenOnTimeout {
-                    // `login` shows the window either way; the person can watch it finish loading.
-                    logStderr("Load of '\(description)' is still running; keeping tab '\(record.tabId)' open for the handoff.")
+                } catch WebKitEngineError.navigationTimedOut(let description)
+                    where keepOpenOnTimeout || handle.delegate.didCommitSinceLoadBegan
+                {
+                    // The page committed (it is usable, still loading subresources), or `login`
+                    // shows the window either way. Keep the tab and say so.
+                    let reason = handle.delegate.didCommitSinceLoadBegan
+                        ? "the page loaded but was still loading resources after the timeout"
+                        : "the page was still loading after the timeout; the window shows it as it finishes"
+                    timeoutWarning = "Load of '\(description)' timed out: \(reason)."
+                    logStderr("\(timeoutWarning ?? "") Keeping tab '\(record.tabId)'.")
                 } catch {
                     // A tab whose first load failed is closed, so `tabs` never lists a dead tab.
                     _ = try? closeTabSync(tabId: record.tabId)
@@ -619,7 +642,8 @@ public final class WebKitEngine: BrowserEngine {
                 profile: record.profile,
                 url: finalURL.isEmpty ? record.url : finalURL,
                 title: finalTitle,
-                epoch: record.epoch
+                epoch: record.epoch,
+                warning: timeoutWarning
             )
         }
     }
@@ -977,9 +1001,19 @@ public final class WebKitEngine: BrowserEngine {
         }
     }
 
+    /// Whether a self-update may restart the daemon now: no window a person is using, no handoff,
+    /// nothing in flight, and no tab used within `quietMs`.
+    public func isIdleForUpdate(quietMs: UInt64) -> Bool {
+        UpdateInstallGate.canInstallNow(tabs: currentActivitySnapshots(), nowMs: Self.nowMs(), quietMs: quietMs)
+    }
+
     /// A person chose Quit: hide every handoff window (cancelling open handoffs) and keep serving.
     public func hideAllWindowsForQuit() {
         for handle in tabs.values where handle.window.isVisible || handle.window.isMiniaturized || handle.hasActiveHandoff {
+            // A hidden window must not stay "minimized": that would protect the tab forever.
+            if handle.window.isMiniaturized {
+                handle.window.deminiaturize(nil)
+            }
             handle.handoffSession.cancelAndHide()
             handle.handoffPresented = false
         }

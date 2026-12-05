@@ -659,13 +659,16 @@ public struct BrowserTabInfo: Codable, Equatable, Sendable {
     public let url: String
     public let title: String
     public let epoch: UInt64
+    /// Set when the tab was kept despite a problem, e.g. a load that timed out after the page committed.
+    public let warning: String?
 
-    public init(tabId: String, profile: String, url: String, title: String, epoch: UInt64) {
+    public init(tabId: String, profile: String, url: String, title: String, epoch: UInt64, warning: String? = nil) {
         self.tabId = tabId
         self.profile = profile
         self.url = url
         self.title = title
         self.epoch = epoch
+        self.warning = warning
     }
 
     public init(record: TabRecord) {
@@ -674,6 +677,7 @@ public struct BrowserTabInfo: Codable, Equatable, Sendable {
         self.url = record.url
         self.title = record.title
         self.epoch = record.epoch
+        self.warning = nil
     }
 }
 
@@ -1085,7 +1089,8 @@ public struct McpDispatcher: Sendable {
                 )
             }
             let tab = try await engine.openTab(url: url, profile: profile, ephemeral: ephemeral)
-            return .text("Opened \(tab.tabId) (profile: \(tab.profile), epoch: \(tab.epoch)) -> \(tab.url)")
+            let opened = "Opened \(tab.tabId) (profile: \(tab.profile), epoch: \(tab.epoch)) -> \(tab.url)"
+            return .text(tab.warning.map { "\(opened)\nWarning: \($0)" } ?? opened)
 
         case "browser_navigate":
             let tabId = try requireString(args, "tabId")

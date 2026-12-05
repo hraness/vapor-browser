@@ -163,13 +163,22 @@ final class VaporHttpServer: @unchecked Sendable {
         var finished = false
         /// The read deadline. Cancelled as soon as the request is answered or handed to a route.
         var deadline: DispatchWorkItem?
+        /// The shorter deadline for the request line and headers. Cancelled once the head parses.
+        var headDeadline: DispatchWorkItem?
 
         func settle() {
             finished = true
             buffer = Data()
             deadline?.cancel()
             deadline = nil
+            headDeadline?.cancel()
+            headDeadline = nil
         }
+    }
+
+    /// Whether a response finished writing. Only touched on `queue`.
+    private final class SendState: @unchecked Sendable {
+        var done = false
     }
 
     /// Whether a connection still counts toward `activeConnections`. Only touched on `queue`.
@@ -180,6 +189,14 @@ final class VaporHttpServer: @unchecked Sendable {
     /// How long a client has to deliver a complete request. Responses may take far longer (a
     /// handoff waits for a person); this bounds only the time we hold a half-sent request.
     private static let requestReadTimeout: TimeInterval = 30
+
+    /// How long a client has to send the request line and headers. Every real client sends them
+    /// at once; a connection that trickles them only holds a slot.
+    private static let headReadTimeout: TimeInterval = 5
+
+    /// How long a response may take to be written. A peer that stops reading is disconnected
+    /// instead of holding its connection (and its slot) open.
+    private static let sendTimeout: TimeInterval = 60
 
     /// How long a refused upload is read and thrown away before the connection is closed. Closing
     /// while the client is still sending resets the connection, and the client never sees the 401
@@ -221,6 +238,16 @@ final class VaporHttpServer: @unchecked Sendable {
         }
         state.deadline = deadline
         queue.asyncAfter(deadline: .now() + Self.requestReadTimeout, execute: deadline)
+        let headDeadline = DispatchWorkItem { [weak self, weak state, weak connection] in
+            guard let self, let state, let connection, !state.finished, state.head == nil else { return }
+            self.finish(
+                state,
+                with: .error(status: 408, reason: "Request Timeout", message: "Request headers were not received in time"),
+                on: connection
+            )
+        }
+        state.headDeadline = headDeadline
+        queue.asyncAfter(deadline: .now() + Self.headReadTimeout, execute: headDeadline)
         receiveHTTPRequest(on: connection, state: state)
     }
 
@@ -273,6 +300,8 @@ final class VaporHttpServer: @unchecked Sendable {
                     framing = value
                 }
                 state.head = head
+                state.headDeadline?.cancel()
+                state.headDeadline = nil
                 state.body = HTTPBodyReader(framing: framing)
                 if head.headers["expect"]?.lowercased() == "100-continue" {
                     connection.send(
@@ -379,7 +408,14 @@ final class VaporHttpServer: @unchecked Sendable {
 
     private func sendResponse(_ response: HTTPResponse, on connection: NWConnection) {
         let payload = response.serialize()
+        let sent = SendState()
+        queue.asyncAfter(deadline: .now() + Self.sendTimeout) { [weak connection] in
+            // The peer stopped reading: give the slot back.
+            guard !sent.done else { return }
+            connection?.cancel()
+        }
         connection.send(content: payload, completion: .contentProcessed { _ in
+            sent.done = true
             connection.cancel()
         })
     }

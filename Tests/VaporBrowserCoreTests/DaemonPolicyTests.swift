@@ -94,4 +94,60 @@ final class DaemonPolicyTests: XCTestCase {
             .printHelp
         )
     }
+
+    func testRelaunchRestartsAServiceRunningAnotherVersion() {
+        let target = "gui/501/town.vapor.browser"
+        XCTAssertEqual(
+            NoArgumentLaunch.kickstartArguments(serviceTarget: target, runningVersion: "0.4.3", thisVersion: "0.4.4"),
+            ["kickstart", "-k", target]
+        )
+        XCTAssertEqual(
+            NoArgumentLaunch.kickstartArguments(serviceTarget: target, runningVersion: "0.4.4", thisVersion: "0.4.4"),
+            ["kickstart", target]
+        )
+        XCTAssertEqual(
+            NoArgumentLaunch.kickstartArguments(serviceTarget: target, runningVersion: nil, thisVersion: "0.4.4"),
+            ["kickstart", target]
+        )
+        // A copy that is not the service's binary never restarts the running service.
+        XCTAssertEqual(
+            NoArgumentLaunch.kickstartArguments(serviceTarget: target, runningVersion: "0.4.5", thisVersion: "0.4.4", isServiceBinary: false),
+            ["kickstart", target]
+        )
+    }
+
+    // MARK: - Update install gate
+
+    func testUpdatesWaitUntilNobodyIsUsingTheDaemon() {
+        let quiet: UInt64 = 300_000
+        let now: UInt64 = 1_000_000
+        XCTAssertTrue(UpdateInstallGate.canInstallNow(tabs: [], nowMs: now, quietMs: quiet))
+        XCTAssertTrue(UpdateInstallGate.canInstallNow(
+            tabs: [TabActivitySnapshot(tabId: "t", lastActiveAtMs: now - quiet)], nowMs: now, quietMs: quiet
+        ))
+        let blockers = [
+            TabActivitySnapshot(tabId: "recent", lastActiveAtMs: now - 1_000),
+            TabActivitySnapshot(tabId: "visible", lastActiveAtMs: 0, isVisible: true),
+            TabActivitySnapshot(tabId: "minimized", lastActiveAtMs: 0, isMiniaturized: true),
+            TabActivitySnapshot(tabId: "handoff", lastActiveAtMs: 0, hasActiveHandoff: true),
+            TabActivitySnapshot(tabId: "busy", lastActiveAtMs: 0, isBusy: true),
+            TabActivitySnapshot(tabId: "future", lastActiveAtMs: now + 1),
+        ]
+        for blocker in blockers {
+            XCTAssertFalse(UpdateInstallGate.canInstallNow(
+                tabs: [TabActivitySnapshot(tabId: "idle", lastActiveAtMs: 0), blocker], nowMs: now, quietMs: quiet
+            ), blocker.tabId)
+        }
+    }
+
+    func testTabInfoCarriesAnOptionalWarning() throws {
+        let plain = try JSONEncoder().encode(BrowserTabInfo(tabId: "t", profile: "p", url: "u", title: "", epoch: 1))
+        XCTAssertFalse(String(decoding: plain, as: UTF8.self).contains("warning"))
+        let warned = BrowserTabInfo(tabId: "t", profile: "p", url: "u", title: "", epoch: 1, warning: "slow")
+        let decoded = try JSONDecoder().decode(BrowserTabInfo.self, from: JSONEncoder().encode(warned))
+        XCTAssertEqual(decoded, warned)
+        // Older daemons send no warning.
+        let legacy = try JSONDecoder().decode(BrowserTabInfo.self, from: Data(#"{"tabId":"t","profile":"p","url":"u","title":"","epoch":1}"#.utf8))
+        XCTAssertNil(legacy.warning)
+    }
 }

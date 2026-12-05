@@ -86,3 +86,38 @@ public enum NoArgumentLaunch {
         return .kickstartService
     }
 }
+
+extension NoArgumentLaunch {
+    /// `launchctl` arguments for the LaunchServices start. Sparkle relaunches the app this way
+    /// after installing an update; launchd's KeepAlive may already have restarted the previous
+    /// version before the new bundle was in place. When the running daemon reports a different
+    /// version than this binary, and this binary is the one the LaunchAgent runs, restart the
+    /// service (`-k`) so launchd loads the bundle on disk. A stray copy opened from elsewhere never
+    /// restarts the service. Otherwise only start it if it is not running.
+    public static func kickstartArguments(
+        serviceTarget: String,
+        runningVersion: String?,
+        thisVersion: String,
+        isServiceBinary: Bool = true
+    ) -> [String] {
+        if isServiceBinary, let runningVersion, runningVersion != thisVersion {
+            return ["kickstart", "-k", serviceTarget]
+        }
+        return ["kickstart", serviceTarget]
+    }
+}
+
+// MARK: - When a downloaded update may install
+
+public enum UpdateInstallGate {
+    /// Default quiet period: no tab used for this long before an update restarts the daemon.
+    public static let defaultQuietMs: UInt64 = 5 * 60 * 1000
+
+    /// An update restarts the daemon, closing every tab, so it waits until no window is visible
+    /// or minimized, no handoff is open, nothing is in flight, and no tab was used within `quietMs`.
+    public static func canInstallNow(tabs: [TabActivitySnapshot], nowMs: UInt64, quietMs: UInt64) -> Bool {
+        tabs.allSatisfy { tab in
+            !tab.isProtected && nowMs >= tab.lastActiveAtMs && nowMs - tab.lastActiveAtMs >= quietMs
+        }
+    }
+}

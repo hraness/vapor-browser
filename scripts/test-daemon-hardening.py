@@ -83,8 +83,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-browser-hardening-") as home:
 <button id="dataopen" onclick="window.open('data:text/html,<title>DATA-POPUP</title>')">dataopen</button>
 <button id="httpopen" onclick="window.open('{fixture_root}/second.html')">httpopen</button>
 <a id="filelink" href="file://{secret}">file link</a>
+<a id="redirfile" href="/redirect-file">redirect to file</a>
+<a id="redirdata" href="/redirect-data">redirect to data</a>
 </body></html>""",
         "/second.html": "<html><head><title>Second</title></head><body>second</body></html>",
+        "/slow-subresource.html": "<html><head><title>Committed</title></head><body>committed<img src=\"/hang\"></body></html>",
     }
 
     class Fixture(http.server.BaseHTTPRequestHandler):
@@ -92,6 +95,20 @@ with tempfile.TemporaryDirectory(prefix="vapor-browser-hardening-") as home:
             pass
 
         def do_GET(self):
+            redirects = {
+                "/redirect-file": f"file://{secret}",
+                "/redirect-data": "data:text/html,<title>REDIRECT-DATA</title>VAPOR-SECRET-REDIRECT",
+            }
+            if self.path in ("/hang", "/hang-document"):
+                # Never answer within the daemon's 20 s load timeout.
+                time.sleep(26)
+                return
+            if self.path in redirects:
+                self.send_response(302)
+                self.send_header("Location", redirects[self.path])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             body = pages.get(self.path)
             if body is None:
                 self.send_response(404)
@@ -162,6 +179,16 @@ with tempfile.TemporaryDirectory(prefix="vapor-browser-hardening-") as home:
         assert time.monotonic() - started < 10, time.monotonic() - started
         print("PASS: chunked bodies decode incrementally; other transfer codings, CL+TE and missing CRLF are refused")
 
+        # --- A client that trickles its headers is cut off after about 5 seconds with a 408.
+        with socket.create_connection(("127.0.0.1", port), timeout=15) as slow:
+            started = time.monotonic()
+            slow.sendall(f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n".encode())
+            reply = slow.recv(65536)
+            elapsed = time.monotonic() - started
+        assert status_of(reply) == 408, reply[:200]
+        assert 3 < elapsed < 10, elapsed
+        print("PASS: an incomplete request head gets 408 after about 5 seconds")
+
         # --- Connection cap: 64 idle connections, the next one gets 503, then capacity returns.
         idle = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(64)]
         try:
@@ -186,6 +213,17 @@ with tempfile.TemporaryDirectory(prefix="vapor-browser-hardening-") as home:
         tabs = rpc({"listTabs": {}})
         assert tabs["ok"] and tabs["data"] == [], tabs
         print("PASS: a failed open closes its tab")
+
+        # A page that committed but is still loading a subresource at the timeout is kept, with a
+        # warning; a document that never arrives is closed.
+        kept = rpc({"openTab": {"url": f"{fixture_root}/slow-subresource.html", "ephemeral": True}})
+        assert kept["ok"] and "timed out" in (kept["data"].get("warning") or ""), kept
+        assert [t["tabId"] for t in rpc({"listTabs": {}})["data"]] == [kept["data"]["tabId"]]
+        rpc({"closeTab": {"tabId": kept["data"]["tabId"]}})
+        lost = rpc({"openTab": {"url": f"{fixture_root}/hang-document", "ephemeral": True}})
+        assert not lost["ok"] and "timed out" in lost["error"], lost
+        assert rpc({"listTabs": {}})["data"] == []
+        print("PASS: a timeout after the page committed keeps the tab with a warning; before commit it closes it")
 
         # --- Pages cannot send the agent's tab to file:, data: or javascript: URLs.
         opened = rpc({"openTab": {"url": f"{fixture_root}/index.html", "ephemeral": True}})
@@ -212,6 +250,17 @@ with tempfile.TemporaryDirectory(prefix="vapor-browser-hardening-") as home:
         time.sleep(1.0)
         href, title, text = tab_state()
         assert href == f"{fixture_root}/index.html" and title == "A-page", (href, title)
+        # A page link that the server redirects to file: or data: does not leave the http page.
+        for link in ("redirfile", "redirdata"):
+            clicked = rpc({"eval": {"tabId": tab, "expression": f"document.getElementById('{link}').click(); true"}})
+            assert clicked["ok"], clicked
+            time.sleep(1.0)
+            href, title, text = tab_state()
+            assert href.startswith("http://"), (link, href)
+            # A cancelled data: redirect can leave the tab on the (empty) http redirect response.
+            if href != f"{fixture_root}/index.html":
+                assert rpc({"navigate": {"tabId": tab, "url": f"{fixture_root}/index.html"}})["ok"]
+            assert "VAPOR-SECRET" not in text and title not in ("REDIRECT-DATA",), (link, title, text)
         logs = rpc({"logs": {"tabId": tab, "clear": False}})
         blocked = [entry for entry in logs["data"] if "Blocked page" in entry["message"]]
         assert len(blocked) >= 4, logs
@@ -227,7 +276,21 @@ with tempfile.TemporaryDirectory(prefix="vapor-browser-hardening-") as home:
         navigated = rpc({"navigate": {"tabId": tab, "url": "data:text/html,<title>AGENT-DATA</title>"}})
         assert navigated["ok"], navigated
         assert tab_state()[1] == "AGENT-DATA", tab_state()
-        print("PASS: pages cannot navigate or pop up to file:, data: or javascript:; http popups and agent data: loads still work")
+        # An agent `open` of an http URL that redirects to file: or data: never lands there either:
+        # the exemption covers only the exact URL the agent asked for.
+        for path in ("/redirect-file", "/redirect-data"):
+            result = rpc({"openTab": {"url": f"{fixture_root}{path}", "ephemeral": True}})
+            if result["ok"]:
+                other = result["data"]["tabId"]
+                value = rpc({"eval": {"tabId": other, "expression": "JSON.stringify([location.href, document.body ? document.body.innerText : ''])"}})
+                if value["ok"]:
+                    other_href, other_text = json.loads(value["data"]["value"])
+                    assert not other_href.startswith(("file:", "data:")), (path, other_href)
+                    assert "VAPOR-SECRET" not in other_text, (path, other_text)
+                rpc({"closeTab": {"tabId": other}})
+            listed = [entry["tabId"] for entry in rpc({"listTabs": {}})["data"]]
+            assert listed == [tab], (path, listed)
+        print("PASS: pages cannot navigate, pop up or redirect to file:, data: or javascript:; http popups and agent data: loads still work")
 
         # --- Screenshots: the daemon never writes a file, whatever path it is given.
         target = Path(home) / "written-by-daemon.png"
