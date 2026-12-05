@@ -31,6 +31,12 @@
 - Start with the pinned `bunx --package https://github.com/hraness/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra map complete-browser-handoff`. Replay the same command with `walk complete-browser-handoff` through `host-run --mode=heavy --lane=mac-ui` and inspect all four PNG checkpoints.
 - This journey runs the actual AppKit footer and WKWebView offscreen with synthetic HTML, a nonpersistent website store, and no network or frontmost window. Synthetic windows cannot become key or main. It exercises resizing, page submission, actual handoff waiter results and window visibility, Return to agent, explicit Hide, and cancellation recovery. Native journey replays use the `mac-ui` lane. The required macOS CI job captures the same four checkpoints in its synthetic `handoff-preview` artifact; inspect them before delivery.
 
+## README and site images
+
+- `docs/images/handoff-*.png` are rendered by the shipping window code, not drawn. `vapor-browser render-marketing <dir>` (`Sources/VaporBrowser/MarketingRenderer.swift`) builds the real handoff window offscreen with a nonpersistent website store and a synthetic sign-in page, and writes 2080×1400 PNGs. No network, no frontmost window, no real account.
+- After changing the handoff footer or window chrome, regenerate them: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer host-run --mode=heavy --lane=mac-ui --label=vapor-browser-screens --artifacts=docs/images -- bash scripts/render-marketing.sh`, look at each image, and commit them with the change. vapor.town serves copies of the same files from `apps/web/public/product/` in hraness/vaportown; update those too.
+- Keep README claims to what ships. It is WebKit, macOS only, and Google sign-in may be refused; say so where the README compares it with Chrome.
+
 ## Required test execution budgets
 
 - `scripts/check-budgets.sh` strictly compiles and discovers every XCTest case, then measures native execution separately from SwiftPM package planning. The Foundation core retains its 6,000 ms limit; cold AppKit/WebKit tests have a separate required 10,000 ms limit in the same CI job.
