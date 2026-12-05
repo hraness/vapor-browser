@@ -105,7 +105,8 @@ final class VaporHttpServer: @unchecked Sendable {
                 logStderr("  POST /mcp      — Streamable HTTP MCP (JSON-RPC 2.0)")
                 logStderr("  POST /rpc      — CLI & stdio bridge RPC")
             case .failed(let error):
-                logStderr("HTTP listener failed: \(error.localizedDescription)")
+                logStderr("HTTP listener failed on http://\(self.host):\(self.port): \(error.localizedDescription)")
+                Foundation.exit(1)
             default:
                 break
             }
