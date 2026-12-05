@@ -8,7 +8,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 swift build --package-path "$ROOT_DIR" --build-tests -Xswiftc -warnings-as-errors
 
 START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-swift test --package-path "$ROOT_DIR" --skip-build
+# Match the build flags so SwiftPM reuses its warm plan rather than planning
+# a second compiler configuration inside the execution-only timing window.
+swift test --package-path "$ROOT_DIR" --skip-build -Xswiftc -warnings-as-errors
 END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 ELAPSED_MS=$((END_MS - START_MS))
 
