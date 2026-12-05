@@ -67,8 +67,7 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func isPendingAgentNavigation(_ url: URL?) -> Bool {
         guard let pending = pendingAgentURL, let url else { return false }
-        return url.absoluteString == pending.absoluteString
-            || url.standardized.absoluteString == pending.standardized.absoluteString
+        return WebNavigationPolicy.isSameNavigationTarget(requested: pending, seen: url)
     }
 
     func waitForLoad(urlDescription: String, timeoutSeconds: Double = 20.0) async throws {
@@ -237,11 +236,13 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     private func recordBlockedNavigation(url: URL?, webView: WKWebView, kind: String) {
-        let scheme = url?.scheme.map { "\($0):" } ?? "(no scheme)"
+        // Name the URL WebKit saw (shortened: a data: URL can be megabytes).
+        var seen = url?.absoluteString ?? "(no URL)"
+        if seen.count > 200 { seen = String(seen.prefix(200)) + "…" }
         let entry = DiagnosticEntry(
             timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
             kind: .pageError,
-            message: "Blocked page \(kind) to a \(scheme) URL; pages may only navigate to http(s).",
+            message: "Blocked page \(kind) to \(seen); pages may only navigate to http(s).",
             url: webView.url?.absoluteString
         )
         onDiagnostic?(entry)
@@ -384,9 +385,18 @@ final class TabHandle {
         handoffPresented && handoffSession.isActive
     }
 
+    /// Set when Quit hid this tab's window while it was minimized. Its Dock tile may linger, but
+    /// the person put it away: it no longer protects the tab. Cleared when the window is shown.
+    var hiddenForQuit = false
+
+    /// Minimized by a person and not since put away with Quit.
+    var isMinimizedByPerson: Bool {
+        window.isMiniaturized && !hiddenForQuit
+    }
+
     /// A person may be using this tab: never reap or evict it.
     var isHumanHeld: Bool {
-        window.isVisible || window.isMiniaturized || hasActiveHandoff
+        window.isVisible || isMinimizedByPerson || hasActiveHandoff
     }
 
     func waitForHandoff() async -> HandoffResult {
@@ -1010,9 +1020,10 @@ public final class WebKitEngine: BrowserEngine {
     /// A person chose Quit: hide every handoff window (cancelling open handoffs) and keep serving.
     public func hideAllWindowsForQuit() {
         for handle in tabs.values where handle.window.isVisible || handle.window.isMiniaturized || handle.hasActiveHandoff {
-            // A hidden window must not stay "minimized": that would protect the tab forever.
+            // Not deminiaturized: that animates the window back on screen right after ⌘Q.
+            // The flag stops a minimized window from protecting the tab forever.
             if handle.window.isMiniaturized {
-                handle.window.deminiaturize(nil)
+                handle.hiddenForQuit = true
             }
             handle.handoffSession.cancelAndHide()
             handle.handoffPresented = false
@@ -1045,6 +1056,7 @@ public final class WebKitEngine: BrowserEngine {
         let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
         let instruction = trimmed?.isEmpty == false ? trimmed : (resetDefaultIfNil ? HandoffDefaults.showMessage : nil)
         handle.handoffPresented = true
+        handle.hiddenForQuit = false
         handle.handoffSession.begin(message: instruction)
         handle.footerView.updateLocation(url: handle.webView.url)
         NSApp.setActivationPolicy(.regular)
@@ -1109,7 +1121,7 @@ public final class WebKitEngine: BrowserEngine {
                 isVisible: handle.window.isVisible,
                 isBusy: handle.inFlightCount > 0,
                 hasActiveHandoff: handle.hasActiveHandoff,
-                isMiniaturized: handle.window.isMiniaturized
+                isMiniaturized: handle.isMinimizedByPerson
             )
         }
     }

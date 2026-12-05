@@ -1500,7 +1500,17 @@ if rawArgs.isEmpty {
     )
     if action == .kickstartService {
         let target = "gui/\(getuid())/\(LaunchAgentConfig.label)"
-        let runningVersion = installedServiceHealthVersion()
+        // After an update, KeepAlive may have respawned the old daemon, which can take several
+        // seconds to listen. Wait for it (up to ~15 s) while the service is loaded, so a slow
+        // start is not mistaken for "not running" and the old code left in place.
+        var runningVersion = installedServiceHealthVersion()
+        if runningVersion == nil, runLaunchctl(["print", target]).status == 0 {
+            let deadline = Date().addingTimeInterval(15)
+            while runningVersion == nil, Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.5)
+                runningVersion = installedServiceHealthVersion()
+            }
+        }
         let arguments = NoArgumentLaunch.kickstartArguments(
             serviceTarget: target, runningVersion: runningVersion, thisVersion: appVersion,
             isServiceBinary: isInstalledServiceBinary()

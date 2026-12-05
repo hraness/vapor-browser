@@ -21,6 +21,54 @@ public enum WebNavigationPolicy {
         }
     }
 
+    /// Whether WebKit's navigation to `seen` is the load the agent asked for (`requested`).
+    /// WebKit rewrites URLs before asking: `file:/x` becomes `file:///x`, scheme and host case are
+    /// lowered, percent escapes may change case. Compare the normalized forms so the agent's own
+    /// `file:` or `data:` load is not mistaken for a page navigation.
+    public static func isSameNavigationTarget(requested: URL, seen: URL) -> Bool {
+        normalizedTarget(requested) == normalizedTarget(seen)
+    }
+
+    static func normalizedTarget(_ url: URL) -> String {
+        let raw = url.absoluteString
+        guard let colon = raw.firstIndex(of: ":") else { return uppercasePercentEscapes(raw) }
+        let scheme = raw[..<colon].lowercased()
+        var rest = String(raw[raw.index(after: colon)...])
+        if scheme == "file" {
+            // file:/x, file:///x and file://localhost/x name the same file.
+            if rest.lowercased().hasPrefix("//localhost/") {
+                rest = String(rest.dropFirst("//localhost".count))
+            } else if rest.hasPrefix("///") {
+                rest = String(rest.dropFirst(2))
+            }
+            return "file://" + uppercasePercentEscapes(rest)
+        }
+        if rest.hasPrefix("//") {
+            // Lowercase the authority (host); leave userinfo/path untouched apart from escapes.
+            let afterSlashes = rest.dropFirst(2)
+            let end = afterSlashes.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterSlashes.endIndex
+            rest = "//" + afterSlashes[..<end].lowercased() + afterSlashes[end...]
+        }
+        return scheme + ":" + uppercasePercentEscapes(rest)
+    }
+
+    private static func uppercasePercentEscapes(_ value: String) -> String {
+        var out = ""
+        out.reserveCapacity(value.count)
+        var chars = Array(value)[...]
+        while let ch = chars.first {
+            chars = chars.dropFirst()
+            if ch == "%", chars.count >= 2, chars[chars.startIndex].isHexDigit, chars[chars.startIndex + 1].isHexDigit {
+                out.append("%")
+                out.append(contentsOf: String(chars.prefix(2)).uppercased())
+                chars = chars.dropFirst(2)
+            } else {
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
     /// Popups (`window.open`, `target="_blank"`) are loaded into the opener's tab. Only http(s).
     public static func allowsPopup(to url: URL?) -> Bool {
         guard let scheme = url?.scheme?.lowercased() else { return false }

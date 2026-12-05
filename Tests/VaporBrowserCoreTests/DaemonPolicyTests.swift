@@ -150,4 +150,20 @@ final class DaemonPolicyTests: XCTestCase {
         let legacy = try JSONDecoder().decode(BrowserTabInfo.self, from: Data(#"{"tabId":"t","profile":"p","url":"u","title":"","epoch":1}"#.utf8))
         XCTAssertNil(legacy.warning)
     }
+
+    func testAgentTargetMatchesWebKitRewrites() {
+        func same(_ a: String, _ b: String) -> Bool {
+            WebNavigationPolicy.isSameNavigationTarget(requested: URL(string: a)!, seen: URL(string: b)!)
+        }
+        XCTAssertTrue(same("file:/tmp/a%20b.html", "file:///tmp/a%20b.html"))
+        XCTAssertTrue(same("file://localhost/tmp/x.html", "file:///tmp/x.html"))
+        XCTAssertTrue(same("FILE:///tmp/x.html", "file:///tmp/x.html"))
+        XCTAssertTrue(same("HTTPS://Example.COM/a%2fb", "https://example.com/a%2Fb"))
+        XCTAssertTrue(same("data:text/html,%3ctitle%3eX", "data:text/html,%3Ctitle%3EX"))
+        // Different targets stay different: path case, other files, other schemes.
+        XCTAssertFalse(same("file:///tmp/x.html", "file:///tmp/X.html"))
+        XCTAssertFalse(same("file:///tmp/x.html", "file:///etc/hosts"))
+        XCTAssertFalse(same("https://example.com/", "data:text/html,hi"))
+        XCTAssertFalse(same("data:text/html,a", "data:text/html,b"))
+    }
 }

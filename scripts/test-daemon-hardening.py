@@ -276,6 +276,16 @@ with tempfile.TemporaryDirectory(prefix="vapor-browser-hardening-") as home:
         navigated = rpc({"navigate": {"tabId": tab, "url": "data:text/html,<title>AGENT-DATA</title>"}})
         assert navigated["ok"], navigated
         assert tab_state()[1] == "AGENT-DATA", tab_state()
+        # ...and open a file: URL written with a single slash, which WebKit rewrites to file:///.
+        agent_file = Path(home) / "agent file.html"
+        agent_file.write_text("<html><head><title>AGENT-FILE</title></head><body>agent file</body></html>")
+        single_slash = "file:" + str(agent_file).replace(" ", "%20")
+        assert single_slash.startswith("file:/") and not single_slash.startswith("file://"), single_slash
+        file_tab = rpc({"openTab": {"url": single_slash, "ephemeral": True}})
+        assert file_tab["ok"], file_tab
+        title = rpc({"eval": {"tabId": file_tab["data"]["tabId"], "expression": "document.title"}})
+        assert title["ok"] and title["data"]["value"] == "AGENT-FILE", (single_slash, title)
+        rpc({"closeTab": {"tabId": file_tab["data"]["tabId"]}})
         # An agent `open` of an http URL that redirects to file: or data: never lands there either:
         # the exemption covers only the exact URL the agent asked for.
         for path in ("/redirect-file", "/redirect-data"):
@@ -290,7 +300,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-browser-hardening-") as home:
                 rpc({"closeTab": {"tabId": other}})
             listed = [entry["tabId"] for entry in rpc({"listTabs": {}})["data"]]
             assert listed == [tab], (path, listed)
-        print("PASS: pages cannot navigate, pop up or redirect to file:, data: or javascript:; http popups and agent data: loads still work")
+        print("PASS: pages cannot navigate, pop up or redirect to file:, data: or javascript:; http popups and agent data:/file: loads still work")
 
         # --- Screenshots: the daemon never writes a file, whatever path it is given.
         target = Path(home) / "written-by-daemon.png"
