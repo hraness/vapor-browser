@@ -4,33 +4,57 @@ import VaporBrowserCore
 import WebKit
 
 /// Minimal custom dark-surface action button for the native handoff footer.
+/// Uses pure GPU-composited `CALayer` state transitions (hover + press) with zero Aqua chrome.
 @MainActor
 final class HandoffActionButton: NSButton {
     private let normalColor: NSColor
+    private let hoverColor: NSColor
     private let highlightedColor: NSColor
-    private let borderColor: NSColor?
+    private let normalBorderColor: NSColor?
+    private let hoverBorderColor: NSColor?
     private let horizontalPadding: CGFloat
     private let minHeight: CGFloat
+    private var isHovered = false {
+        didSet {
+            if isHovered != oldValue {
+                updateLayerColors(animated: true)
+            }
+        }
+    }
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override var isHighlighted: Bool {
+        didSet {
+            if isHighlighted != oldValue {
+                updateLayerColors(animated: false)
+            }
+        }
+    }
 
     init(
         title: String,
         font: NSFont,
         textColor: NSColor,
         backgroundColor: NSColor,
+        hoverBackgroundColor: NSColor,
         highlightedBackgroundColor: NSColor,
         borderColor: NSColor? = nil,
+        hoverBorderColor: NSColor? = nil,
         horizontalPadding: CGFloat = 16,
         minHeight: CGFloat = 34
     ) {
         self.normalColor = backgroundColor
+        self.hoverColor = hoverBackgroundColor
         self.highlightedColor = highlightedBackgroundColor
-        self.borderColor = borderColor
+        self.normalBorderColor = borderColor
+        self.hoverBorderColor = hoverBorderColor ?? borderColor
         self.horizontalPadding = horizontalPadding
         self.minHeight = minHeight
         super.init(frame: .zero)
 
         isBordered = false
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         setButtonType(.momentaryChange)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -46,12 +70,12 @@ final class HandoffActionButton: NSButton {
         )
 
         layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        layer?.backgroundColor = normalColor.cgColor
-        if let borderColor {
+        if borderColor != nil || hoverBorderColor != nil {
             layer?.borderWidth = 1
-            layer?.borderColor = borderColor.cgColor
         }
+        updateLayerColors(animated: false)
     }
 
     @available(*, unavailable)
@@ -67,9 +91,42 @@ final class HandoffActionButton: NSButton {
         )
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        layer?.backgroundColor = (isHighlighted ? highlightedColor : normalColor).cgColor
-        super.draw(dirtyRect)
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    private func updateLayerColors(animated: Bool) {
+        let targetBg = isHighlighted ? highlightedColor : (isHovered ? hoverColor : normalColor)
+        let targetBorder = isHovered ? hoverBorderColor : normalBorderColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        CATransaction.setAnimationDuration(0.08)
+        layer?.backgroundColor = targetBg.cgColor
+        if let targetBorder {
+            layer?.borderColor = targetBorder.cgColor
+        }
+        CATransaction.commit()
     }
 }
 
@@ -90,11 +147,12 @@ final class HandoffFooterView: NSView {
     init(profile: String, initialMessage: String, initialURL: URL? = nil) {
         self.profile = profile
 
-        let primaryFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        let secondaryFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        let primaryFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .semibold)
+        let secondaryFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
         let primaryColor = NSColor(srgbRed: 0xF0 / 255.0, green: 0xF0 / 255.0, blue: 0xF2 / 255.0, alpha: 1.0)
         let mutedColor = NSColor(srgbRed: 0x8E / 255.0, green: 0x91 / 255.0, blue: 0x98 / 255.0, alpha: 1.0)
         let terracotta = NSColor(srgbRed: 0xE8 / 255.0, green: 0x5D / 255.0, blue: 0x2A / 255.0, alpha: 1.0)
+        let terracottaHover = NSColor(srgbRed: 0xF0 / 255.0, green: 0x6B / 255.0, blue: 0x39 / 255.0, alpha: 1.0)
         let terracottaPressed = NSColor(srgbRed: 0xCC / 255.0, green: 0x4E / 255.0, blue: 0x20 / 255.0, alpha: 1.0)
 
         self.messageLabel = NSTextField(wrappingLabelWithString: initialMessage)
@@ -117,11 +175,13 @@ final class HandoffFooterView: NSView {
 
         self.cancelButton = HandoffActionButton(
             title: "Cancel",
-            font: NSFont.systemFont(ofSize: 13, weight: .medium),
+            font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium),
             textColor: NSColor(srgbRed: 0xD2 / 255.0, green: 0xD4 / 255.0, blue: 0xDA / 255.0, alpha: 1.0),
             backgroundColor: NSColor(white: 1.0, alpha: 0.08),
-            highlightedBackgroundColor: NSColor(white: 1.0, alpha: 0.14),
+            hoverBackgroundColor: NSColor(white: 1.0, alpha: 0.12),
+            highlightedBackgroundColor: NSColor(white: 1.0, alpha: 0.16),
             borderColor: NSColor(white: 1.0, alpha: 0.14),
+            hoverBorderColor: NSColor(white: 1.0, alpha: 0.22),
             horizontalPadding: 14,
             minHeight: 34
         )
@@ -130,9 +190,10 @@ final class HandoffFooterView: NSView {
 
         self.doneButton = HandoffActionButton(
             title: "Done",
-            font: NSFont.systemFont(ofSize: 13.5, weight: .semibold),
+            font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold),
             textColor: NSColor.white,
             backgroundColor: terracotta,
+            hoverBackgroundColor: terracottaHover,
             highlightedBackgroundColor: terracottaPressed,
             borderColor: nil,
             horizontalPadding: 18,
@@ -145,6 +206,7 @@ final class HandoffFooterView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: 1280, height: Self.height))
 
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.backgroundColor = NSColor(
             srgbRed: 0x1E / 255.0,
             green: 0x1F / 255.0,
@@ -259,6 +321,8 @@ func installHandoffContentView(
     initialURL: URL? = nil
 ) -> HandoffFooterView {
     let container = NSView(frame: window.contentRect(forFrameRect: window.frame))
+    container.wantsLayer = true
+    container.layerContentsRedrawPolicy = .onSetNeedsDisplay
     container.autoresizingMask = [.width, .height]
 
     webView.translatesAutoresizingMaskIntoConstraints = false
