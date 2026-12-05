@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "journeys": {
+    "complete-browser-handoff": {
+      "title": "Use a verification page without the handoff footer covering it",
+      "start": "Real offscreen AppKit and WKWebView with synthetic HTML and a nonpersistent profile. Requires full Xcode and the mac-native host-run lane; no window is shown and no account is contacted.",
+      "steps": [
+        {
+          "action": "Open a verification page in a normal window.",
+          "expect": "The page fills the area above the compact 68-point footer; instructions and both actions are visible.",
+          "image": "01-verification-page.png"
+        },
+        {
+          "action": "Shrink to the minimum window size and submit the page confirmation.",
+          "expect": "The page remains usable, verification succeeds, and Done and Cancel stay inside the footer.",
+          "image": "02-small-window-verified.png"
+        },
+        {
+          "action": "Choose Done, resize larger, and exercise Cancel.",
+          "expect": "Done and Cancel invoke their callbacks, the footer remains compact, and the page remains visible.",
+          "image": "03-cancel-recovery.png"
+        }
+      ],
+      "run": ["bash", "scripts/replay-handoff.sh"],
+      "sources": ["Sources/VaporBrowserUI/HandoffFooter.swift", "Sources/VaporBrowser/WebKitEngine.swift", "Tests/VaporBrowserUITests/HandoffLayoutTests.swift"]
+    }
+  }
+}

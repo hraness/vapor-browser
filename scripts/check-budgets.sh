@@ -4,35 +4,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Pre-build with warnings-as-errors so swift_test_ms measures warm test execution, not compilation.
-swift build --package-path "$ROOT_DIR" --build-tests -Xswiftc -warnings-as-errors
-
-START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-swift test --package-path "$ROOT_DIR" --skip-build
-END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-ELAPSED_MS=$((END_MS - START_MS))
-
-python3 - "$ROOT_DIR/budgets.json" "$ELAPSED_MS" <<'PY'
-import json, os, sys
-cfg = json.load(open(sys.argv[1]))
-elapsed = int(sys.argv[2])
-spec = cfg["budgets"]["swift_test_ms"]
-mx, goal = spec["max"], spec["goal"]
-ok = elapsed <= mx
-headroom = (mx - elapsed) / mx if mx > 0 else 0.0
-status = "FAIL" if not ok else ("RATCHET" if headroom >= cfg.get("ratchetHeadroomRatio", 0.2) else "OK")
-md = "\n".join([
-    "### Performance & Test Budgets (`vapor-browser`)",
-    "",
-    "| Metric | Actual | Max Budget | Burn-Down Goal | Status |",
-    "| :--- | ---: | ---: | ---: | :---: |",
-    f"| `swift_test_ms` | **{elapsed} ms** | <= {mx} ms | {goal} ms | {status} |",
-    "",
-])
-print(md)
-if os.environ.get("GITHUB_STEP_SUMMARY"):
-    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-        f.write(md + "\n")
-if not ok:
-    sys.exit(1)
-PY
+python3 "$ROOT_DIR/scripts/test-budget-runner-tests.py"
+TEST_LIST="$(mktemp)"
+trap 'rm -f "$TEST_LIST"' EXIT
+# Strictly build/discover every target before timing native execution.
+swift test --package-path "$ROOT_DIR" -Xswiftc -warnings-as-errors list > "$TEST_LIST"
+BIN_PATH="$(swift build --package-path "$ROOT_DIR" --show-bin-path)"
+python3 "$ROOT_DIR/scripts/test-budget-runner.py" "$ROOT_DIR" "$BIN_PATH" "$TEST_LIST"

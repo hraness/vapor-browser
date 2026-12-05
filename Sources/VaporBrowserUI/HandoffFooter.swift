@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import VaporBrowserCore
 import WebKit
 
 /// Minimal custom dark-surface action button for the native handoff footer.
@@ -132,8 +131,8 @@ final class HandoffActionButton: NSButton {
 
 /// High-legibility matte Rex charcoal (`#1e1f22`) handoff action footer pinned below a `WKWebView`.
 @MainActor
-final class HandoffFooterView: NSView {
-    static let height: CGFloat = 68
+public final class HandoffFooterView: NSView {
+    public static let height: CGFloat = 68
 
     private let profile: String
     private let messageLabel: NSTextField
@@ -141,10 +140,10 @@ final class HandoffFooterView: NSView {
     private let cancelButton: HandoffActionButton
     private let doneButton: HandoffActionButton
 
-    var onDone: (() -> Void)?
-    var onCancel: (() -> Void)?
+    public var onDone: (() -> Void)?
+    public var onCancel: (() -> Void)?
 
-    init(profile: String, initialMessage: String, initialURL: URL? = nil) {
+    public init(profile: String, initialMessage: String, initialURL: URL? = nil) {
         self.profile = profile
 
         let primaryFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .semibold)
@@ -253,7 +252,9 @@ final class HandoffFooterView: NSView {
         addSubview(buttonStack)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(greaterThanOrEqualToConstant: Self.height),
+            // WKWebView has no intrinsic height. A minimum alone lets this footer
+            // consume the entire content view and collapse the page to zero.
+            heightAnchor.constraint(equalToConstant: Self.height),
 
             hairline.topAnchor.constraint(equalTo: topAnchor),
             hairline.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -281,14 +282,14 @@ final class HandoffFooterView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func updateMessage(_ message: String) {
+    public func updateMessage(_ message: String) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             messageLabel.stringValue = trimmed
         }
     }
 
-    func updateLocation(url: URL?) {
+    public func updateLocation(url: URL?) {
         subtitleLabel.stringValue = Self.formatSubtitle(profile: profile, url: url)
     }
 
@@ -313,13 +314,14 @@ final class HandoffFooterView: NSView {
 
 /// Assembles a vertical container view with `WKWebView` above `HandoffFooterView` inside an `NSWindow`.
 @MainActor
-func installHandoffContentView(
+public func installHandoffContentView(
     in window: NSWindow,
     webView: WKWebView,
     profile: String,
     initialMessage: String,
     initialURL: URL? = nil
 ) -> HandoffFooterView {
+    window.contentMinSize = NSSize(width: 560, height: 388)
     let container = NSView(frame: window.contentRect(forFrameRect: window.frame))
     container.wantsLayer = true
     container.layerContentsRedrawPolicy = .onSetNeedsDisplay
