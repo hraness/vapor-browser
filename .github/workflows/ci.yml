@@ -65,6 +65,8 @@ jobs:
         env:
           RA_WALK_DIR: ${{ runner.temp }}/handoff-preview
         run: bash scripts/check-budgets.sh
+      - name: Verify CLI login transport and missing-daemon recovery
+        run: python3 scripts/test-login-handoff.py "$(swift build --show-bin-path)/vapor-browser"
       - name: Save synthetic native handoff checkpoints
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

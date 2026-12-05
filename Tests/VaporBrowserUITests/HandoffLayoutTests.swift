@@ -27,7 +27,7 @@ final class HandoffLayoutTests: XCTestCase {
         }
         defer { session.tearDown(); window.close() }
         session.begin(message: "Complete verification above, then choose Return to agent.")
-        window.orderBack(nil)
+        window.showOffscreen()
         window.contentView?.layoutSubtreeIfNeeded()
         page.loadHTMLString("""
         <!doctype html><html><meta name="viewport" content="width=device-width">
@@ -79,13 +79,13 @@ final class HandoffLayoutTests: XCTestCase {
         XCTAssertFalse(window.isVisible)
         XCTAssertEqual(session.result, completed)
         session.begin(message: "Review the page, or Cancel to return without completing verification.")
-        window.orderBack(nil)
+        window.showOffscreen()
         cancel.performClick(nil)
         let cancelled = try XCTUnwrap(session.result)
         XCTAssertEqual(cancelled.status, "cancelled")
         XCTAssertFalse(window.isVisible)
         session.begin(message: "The same page is ready for another handoff.")
-        window.orderBack(nil)
+        window.showOffscreen()
         window.setContentSize(NSSize(width: 900, height: 650))
         window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertTrue(window.isVisible)

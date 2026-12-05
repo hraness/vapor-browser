@@ -261,7 +261,8 @@ private func runLogin(args: [String]) -> Int32 {
         return 2
     }
 
-    let rawURL = flagValue("--url", in: args) ?? (pos.count > 1 ? pos[1] : "about:blank")
+    let rawURL = pos.count > 1 ? pos[1] : "about:blank"
+    let daemonURL = flagValue("--url", in: args) ?? defaultDaemonURL
     let targetURL: URL
     if rawURL.contains("://") || rawURL.hasPrefix("about:") || rawURL.hasPrefix("file:") {
         guard let parsed = URL(string: rawURL) else {
@@ -283,7 +284,7 @@ private func runLogin(args: [String]) -> Int32 {
     logStderr("Opening login in the persistent Browser daemon for profile '\(profile)'.")
     logStderr("Choose Return to agent when sign-in is complete; the page will stay open.")
     switch LoginHandoff.run(profile: profile, url: targetURL.absoluteString, message: handoffMessage, request: { command, timeout in
-        sendDaemonRPC(daemonURL: defaultDaemonURL, command: command, timeoutSeconds: timeout)
+        sendDaemonRPC(daemonURL: daemonURL, command: command, timeoutSeconds: timeout)
     }) {
     case .success(let result):
         printPrettyJSON(result)

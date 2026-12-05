@@ -93,7 +93,7 @@ cd vapor-browser
 ### 2. Authenticate a persistent profile (human handoff)
 
 ```bash
-vapor-browser login work --url https://github.com
+vapor-browser login work https://github.com
 ```
 
 Sign in inside the native macOS WebKit window (SSO, passkeys, 2FA, CAPTCHA), then choose **Return to agent**. The CLI returns `status: done` and the page stays open with an inactive **Returned** state and a **Hide** action. **Cancel**, Escape during an active handoff, or closing the window returns `status: cancelled` and hides it. Showing the tab again starts a fresh handoff. Cookies and storage persist under the `work` `WKWebsiteDataStore` container (deterministic UUIDv5 namespace shared with [`vapor-plugin-claude-reset`](https://github.com/hraness/vapor-plugin-claude-reset) for `claude:<id>` profiles).

@@ -9,6 +9,14 @@ final class HandoffTestWindow: NSWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
+    func showOffscreen() {
+        // AppKit normalizes the constructor's origin before first ordering.
+        // Set it explicitly while hidden, and retain it across later ordering.
+        setFrameOrigin(NSPoint(x: -12000, y: -12000))
+        orderBack(nil)
+        setFrameOrigin(NSPoint(x: -12000, y: -12000))
+    }
 }
 
 final class HandoffSessionTests: XCTestCase {
@@ -34,7 +42,7 @@ final class HandoffSessionTests: XCTestCase {
             HandoffResult(status: status, tabId: "tab_fixture", url: "https://example.invalid/account", title: "Authenticated page")
         }
         session.begin()
-        window.orderBack(nil)
+        window.showOffscreen()
         return (window, footer, session)
     }
 
@@ -121,7 +129,7 @@ final class HandoffSessionTests: XCTestCase {
         XCTAssertFalse(window.isVisible)
 
         session.begin(message: "Try again")
-        window.orderBack(nil)
+        window.showOffscreen()
         XCTAssertTrue(session.isActive)
         XCTAssertTrue(try button("Return to agent", in: footer).isEnabled)
         window.performClose(nil)
