@@ -90,7 +90,7 @@ public enum LoginHandoff {
         request: (DaemonCommand, TimeInterval) -> Result<DaemonResult, Error>
     ) -> Result<JSONValue, LoginHandoffError> {
         let opened: DaemonResult
-        switch request(.openTab(url: url, profile: profile, ephemeral: false), 30) {
+        switch request(.openTab(url: url, profile: profile, ephemeral: false, keepOpenOnTimeout: true), 30) {
         case .failure: return .failure(.daemonUnavailable)
         case .success(let value): opened = value
         }

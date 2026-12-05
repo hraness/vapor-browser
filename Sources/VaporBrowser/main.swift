@@ -125,8 +125,10 @@ private func installStandardMenus() {
 
     let appMenuItem = NSMenuItem()
     let appMenu = NSMenu()
+    // ⌘Q reaches `DaemonAppDelegate.applicationShouldTerminate`, which hides the windows and
+    // keeps the daemon serving: agents and other windows depend on it.
     appMenu.addItem(
-        withTitle: "Quit Vapor Browser",
+        withTitle: "Close Vapor Browser Windows",
         action: #selector(NSApplication.terminate(_:)),
         keyEquivalent: "q"
     )
@@ -144,6 +146,97 @@ private func installStandardMenus() {
 
     NSApp.mainMenu = mainMenu
 }
+
+// MARK: - Quit Handling
+
+/// Keeps a person's Quit (⌘Q, Dock) from stopping the daemon: windows are hidden instead.
+/// launchd and signal shutdowns, logout/restart, and Sparkle's relaunch still terminate.
+@MainActor
+final class DaemonAppDelegate: NSObject, NSApplicationDelegate {
+    var allowTermination = false
+    var hideWindows: (() -> Void)?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if allowTermination || Self.isSystemQuit() {
+            return .terminateNow
+        }
+        logStderr("Quit requested from a window; hiding windows and keeping the daemon running.")
+        hideWindows?()
+        return .terminateCancel
+    }
+
+    /// Logout, restart and shutdown send a quit Apple Event carrying a reason; refusing those would
+    /// block the person's logout.
+    private static func isSystemQuit() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == kCoreEventClass,
+              event.eventID == kAEQuitApplication
+        else {
+            return false
+        }
+        return event.attributeDescriptor(forKeyword: kAEQuitReason) != nil
+    }
+}
+
+#if canImport(Sparkle)
+/// Installs downloaded updates without dialogs. ⌘Q no longer quits the daemon, so waiting for a
+/// quit could wait forever: once an update is ready, it is installed as soon as the daemon is idle
+/// (no window in use, no handoff, nothing in flight, no recent agent activity), checked every
+/// minute. Sparkle then quits the daemon, replaces the bundle and relaunches it; the relaunch
+/// restarts the LaunchAgent so launchd runs the new bundle (see `NoArgumentLaunch`).
+@MainActor
+final class DaemonUpdaterDelegate: NSObject, SPUUpdaterDelegate {
+    weak var appDelegate: DaemonAppDelegate?
+    /// Whether restarting the daemon now would interrupt anyone. Set once the engine exists.
+    var isIdle: (() -> Bool)?
+    private var pendingInstall: (() -> Void)?
+    private var retryTimer: Timer?
+    static let retryInterval: TimeInterval = 60
+
+    nonisolated func updater(
+        _ updater: SPUUpdater,
+        willInstallUpdateOnQuit item: SUAppcastItem,
+        immediateInstallationBlock immediateInstallHandler: @escaping () -> Void
+    ) -> Bool {
+        let version = item.displayVersionString
+        let install = UncheckedSendableBlock(immediateInstallHandler)
+        MainActor.assumeIsolated {
+            logStderr("Update \(version) is ready; installing when the daemon is idle.")
+            self.pendingInstall = install.block
+            self.installIfIdle()
+        }
+        return true
+    }
+
+    nonisolated func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        MainActor.assumeIsolated {
+            appDelegate?.allowTermination = true
+        }
+    }
+
+    private func installIfIdle() {
+        guard let install = pendingInstall else { return }
+        if isIdle?() == true {
+            retryTimer?.invalidate()
+            retryTimer = nil
+            pendingInstall = nil
+            logStderr("Installing the downloaded update and relaunching.")
+            appDelegate?.allowTermination = true
+            install()
+            return
+        }
+        guard retryTimer == nil else { return }
+        retryTimer = Timer.scheduledTimer(withTimeInterval: Self.retryInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.installIfIdle() }
+        }
+    }
+}
+
+private struct UncheckedSendableBlock: @unchecked Sendable {
+    let block: () -> Void
+    init(_ block: @escaping () -> Void) { self.block = block }
+}
+#endif
 
 // MARK: - Signal Handling
 
@@ -267,26 +360,43 @@ private func runServe(args: [String]) -> Int32 {
 
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    let appDelegate = DaemonAppDelegate()
+    app.delegate = appDelegate
     installStandardMenus()
 
     #if canImport(Sparkle)
     var sparkleUpdaterController: SPUStandardUpdaterController?
-    if Bundle.main.bundleURL.pathExtension == "app",
-       Bundle.main.bundleIdentifier != nil
-    {
+    let updaterDelegate = DaemonUpdaterDelegate()
+    updaterDelegate.appDelegate = appDelegate
+    let bundlePath = Bundle.main.bundleURL.path
+    if BundlePlacement.isEmbeddedInAnotherApp(bundlePath: bundlePath) {
+        // The containing app updates this copy; a self-update would break its code signature.
+        logStderr("Sparkle disabled: this copy is bundled inside another app, which updates it.")
+    } else if BundlePlacement.allowsSelfUpdate(bundlePath: bundlePath, hasBundleIdentifier: Bundle.main.bundleIdentifier != nil) {
         let controller = SPUStandardUpdaterController(
-            startingUpdater: true,
-            updaterDelegate: nil,
+            startingUpdater: false,
+            updaterDelegate: updaterDelegate,
             userDriverDelegate: nil
         )
+        // A background daemon must not show update dialogs: download silently and install when
+        // the daemon next quits; launchd (KeepAlive) starts the new version.
+        controller.updater.automaticallyChecksForUpdates = true
+        controller.updater.automaticallyDownloadsUpdates = true
+        controller.startUpdater()
         sparkleUpdaterController = controller
         let feedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String ?? "(unset)"
-        logStderr("Sparkle automatic updater initialized (feed: \(feedURL)).")
+        logStderr("Sparkle automatic updater initialized (feed: \(feedURL); installs silently when idle).")
     }
     #endif
 
     let reaperPolicy = TabReaperPolicy(maxTabs: maxTabs, idleTTLMs: idleTTLMs)
     let engine = WebKitEngine(reaperPolicy: reaperPolicy)
+    appDelegate.hideWindows = { [weak engine] in engine?.hideAllWindowsForQuit() }
+    #if canImport(Sparkle)
+    updaterDelegate.isIdle = { [weak engine] in
+        engine?.isIdleForUpdate(quietMs: UpdateInstallGate.defaultQuietMs) ?? true
+    }
+    #endif
     engine.startReaper()
     engine.startMemoryPressureMonitor()
 
@@ -314,6 +424,7 @@ private func runServe(args: [String]) -> Int32 {
         server.stop()
         DispatchQueue.main.async {
             engine.stopBackgroundMonitors()
+            appDelegate.allowTermination = true
             NSApp.terminate(nil)
         }
     }
@@ -321,7 +432,9 @@ private func runServe(args: [String]) -> Int32 {
     app.run()
     #if canImport(Sparkle)
     _ = sparkleUpdaterController
+    _ = updaterDelegate
     #endif
+    _ = appDelegate
     return 0
 }
 
@@ -1321,11 +1434,105 @@ private func runService(args: [String]) -> Int32 {
     }
 }
 
+// MARK: - LaunchServices start
+
+/// The version the installed service reports on `/health`, read from the LaunchAgent's `--listen`.
+private func installedServiceHealthVersion() -> String? {
+    var listen = "\(VaporHttpServer.defaultHost):\(VaporHttpServer.defaultPort)"
+    if let plist = NSDictionary(contentsOf: LaunchAgentConfig.defaultPlistURL()),
+       let arguments = plist["ProgramArguments"] as? [String],
+       let index = arguments.firstIndex(of: "--listen"), index + 1 < arguments.count
+    {
+        listen = arguments[index + 1]
+    }
+    guard let parsed = parseListenAddress(listen) else { return nil }
+    let host = (parsed.host == "0.0.0.0" || parsed.host == "::") ? "127.0.0.1" : parsed.host
+    let hostPart = host.contains(":") ? "[\(host)]" : host
+    guard case .success((200, let data)) = sendHTTPRequest(
+        urlString: "http://\(hostPart):\(parsed.port)/health", method: "GET", timeoutSeconds: 1.5
+    ) else {
+        return nil
+    }
+    return (try? JSONDecoder().decode([String: String].self, from: data))?["version"]
+}
+
+/// Whether this executable is the one the LaunchAgent runs (its first `ProgramArguments` entry).
+private func isInstalledServiceBinary() -> Bool {
+    guard let plist = NSDictionary(contentsOf: LaunchAgentConfig.defaultPlistURL()),
+          let binary = (plist["ProgramArguments"] as? [String])?.first
+    else {
+        return false
+    }
+    let mine = resolveCurrentExecutableURL().resolvingSymlinksInPath().standardizedFileURL.path
+    return URL(fileURLWithPath: binary).resolvingSymlinksInPath().standardizedFileURL.path == mine
+}
+
+/// A LaunchServices start has no terminal, so write where a person can find it: the service log
+/// (`~/Library/Logs/vapor-browser.log`) and the unified log (Console.app).
+private func reportLaunchServicesProblem(_ message: String) {
+    NSLog("vapor-browser: %@", message)
+    logStderr(message)
+    let logURL = LaunchAgentConfig.defaultLogURL()
+    let line = Data("[vapor-browser] \(ISO8601DateFormatter().string(from: Date())) \(message)\n".utf8)
+    if let handle = try? FileHandle(forWritingTo: logURL) {
+        handle.seekToEndOfFile()
+        handle.write(line)
+        try? handle.close()
+    } else {
+        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? line.write(to: logURL)
+    }
+}
+
 // MARK: - Main Entry Point
 
-let rawArgs = Array(CommandLine.arguments.dropFirst())
+let rawArgs = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
 
-if rawArgs.isEmpty || hasFlag(["-h", "--help"], in: [rawArgs[0]]) {
+if rawArgs.isEmpty {
+    // Finder, `open` and Sparkle's relaunch start the app through LaunchServices with no
+    // arguments. Hand control back to the installed LaunchAgent instead of leaving it down.
+    let action = NoArgumentLaunch.decide(
+        arguments: rawArgs,
+        runningFromAppBundle: Bundle.main.bundleURL.pathExtension == "app",
+        stdinIsTerminal: isatty(STDIN_FILENO) != 0,
+        stdoutIsTerminal: isatty(STDOUT_FILENO) != 0,
+        launchAgentInstalled: FileManager.default.fileExists(atPath: LaunchAgentConfig.defaultPlistURL().path)
+    )
+    if action == .kickstartService {
+        let target = "gui/\(getuid())/\(LaunchAgentConfig.label)"
+        // After an update, KeepAlive may have respawned the old daemon, which can take several
+        // seconds to listen. Wait for it (up to ~15 s) while the service is loaded, so a slow
+        // start is not mistaken for "not running" and the old code left in place.
+        var runningVersion = installedServiceHealthVersion()
+        if runningVersion == nil, runLaunchctl(["print", target]).status == 0 {
+            let deadline = Date().addingTimeInterval(15)
+            while runningVersion == nil, Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.5)
+                runningVersion = installedServiceHealthVersion()
+            }
+        }
+        let arguments = NoArgumentLaunch.kickstartArguments(
+            serviceTarget: target, runningVersion: runningVersion, thisVersion: appVersion,
+            isServiceBinary: isInstalledServiceBinary()
+        )
+        let result = runLaunchctl(arguments)
+        if result.status != 0 {
+            let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            reportLaunchServicesProblem(
+                "Could not start the Vapor Browser service (launchctl \(arguments.joined(separator: " ")) exited \(result.status): \(detail)). Run `vapor-browser service install`."
+            )
+        } else if arguments.contains("-k") {
+            reportLaunchServicesProblem(
+                "Restarted the Vapor Browser service: it was running \(runningVersion ?? "?"), this bundle is \(appVersion)."
+            )
+        }
+        exit(0)
+    }
+    printHelp()
+    exit(0)
+}
+
+if hasFlag(["-h", "--help"], in: [rawArgs[0]]) {
     printHelp()
     exit(0)
 }
@@ -1391,8 +1598,10 @@ case "check-updates":
         ?? "https://github.com/hraness/vapor-browser/releases/latest/download/appcast.xml"
     print("vapor-browser v\(appVersion) (build \(VaporBrowserVersion.buildNumber))")
     print("Appcast feed: \(feedURL)")
-    if Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil {
-        print("Automatic updates: enabled via Sparkle 2 when running VaporBrowser.app in daemon mode (`vapor-browser serve`).")
+    if BundlePlacement.isEmbeddedInAnotherApp(bundlePath: Bundle.main.bundleURL.path) {
+        print("Automatic updates: handled by the app this copy is bundled in; Sparkle is disabled here.")
+    } else if Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil {
+        print("Automatic updates: enabled via Sparkle 2 in daemon mode (`vapor-browser serve`); downloaded silently and installed when the daemon quits.")
     } else {
         print("Automatic updates: install VaporBrowser.app to enable Sparkle 2 background updates in daemon mode (`vapor-browser serve`).")
     }

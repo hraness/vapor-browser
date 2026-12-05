@@ -4,8 +4,8 @@ import Foundation
 
 /// Centralized semantic version for `vapor-browser` core, daemon, CLI, and MCP server.
 public enum VaporBrowserVersion {
-    public static let current = "0.4.3"
-    public static let buildNumber = "9"
+    public static let current = "0.4.4"
+    public static let buildNumber = "10"
 }
 
 // MARK: - Tab Activity & Reaper Policy
@@ -16,25 +16,38 @@ public struct TabActivitySnapshot: Equatable, Sendable {
     public let lastActiveAtMs: UInt64
     public let isVisible: Bool
     public let isBusy: Bool
+    /// A person was handed this tab (`login`, `show`) and has not finished or cancelled.
+    public let hasActiveHandoff: Bool
+    /// The window is in the Dock. `NSWindow.isVisible` is false for it, but a person put it there.
+    public let isMiniaturized: Bool
 
     public init(
         tabId: String,
         lastActiveAtMs: UInt64,
         isVisible: Bool = false,
-        isBusy: Bool = false
+        isBusy: Bool = false,
+        hasActiveHandoff: Bool = false,
+        isMiniaturized: Bool = false
     ) {
         self.tabId = tabId
         self.lastActiveAtMs = lastActiveAtMs
         self.isVisible = isVisible
         self.isBusy = isBusy
+        self.hasActiveHandoff = hasActiveHandoff
+        self.isMiniaturized = isMiniaturized
+    }
+
+    /// A tab a person may be using, or one with an operation in flight. Never reaped or evicted.
+    public var isProtected: Bool {
+        isVisible || isBusy || hasActiveHandoff || isMiniaturized
     }
 }
 
 /// Deterministic, zero-I/O policy for idle tab reaping, LRU tab-cap eviction,
 /// and memory-pressure reclamation.
 ///
-/// Visible (`isVisible == true`) and busy (`isBusy == true`) tabs are NEVER selected
-/// for reaping or eviction so active user windows and in-flight operations are protected.
+/// Protected tabs (`isProtected`: visible, minimized, in an active handoff, or busy) are NEVER
+/// selected for reaping or eviction, so windows a person is using and in-flight operations survive.
 public struct TabReaperPolicy: Equatable, Sendable {
     public static let defaultMaxTabs = 16
     public static let defaultIdleTTLMs: UInt64 = 30 * 60 * 1000
@@ -102,8 +115,7 @@ public struct TabReaperPolicy: Equatable, Sendable {
         guard idleTTLMs > 0 else { return [] }
         return tabs
             .filter { tab in
-                !tab.isVisible
-                    && !tab.isBusy
+                !tab.isProtected
                     && nowMs >= tab.lastActiveAtMs
                     && (nowMs - tab.lastActiveAtMs) >= idleTTLMs
             }
@@ -113,12 +125,12 @@ public struct TabReaperPolicy: Equatable, Sendable {
 
     /// Selects a single LRU eviction candidate when `tabs.count >= maxTabs`.
     ///
-    /// Returns `nil` if under capacity or if every open tab is visible or busy
-    /// (visible user windows are never evicted).
+    /// Returns `nil` if under capacity or if every open tab is protected
+    /// (windows a person is using are never evicted).
     public func selectEvictionCandidate(tabs: [TabActivitySnapshot]) -> String? {
         guard tabs.count >= maxTabs else { return nil }
         return tabs
-            .filter { !$0.isVisible && !$0.isBusy }
+            .filter { !$0.isProtected }
             .sorted(by: Self.oldestFirst)
             .first?
             .tabId
@@ -127,37 +139,26 @@ public struct TabReaperPolicy: Equatable, Sendable {
     /// Selects tabs to reap under memory pressure (`critical == false` for warning,
     /// `critical == true` for critical).
     ///
-    /// - Eligible tabs are `!isVisible && !isBusy`, sorted oldest first.
+    /// - Eligible tabs are unprotected (`!isProtected`), sorted oldest first.
     /// - On critical pressure: returns all eligible tabs.
-    /// - On warning pressure: returns eligible tabs older than
-    ///   `min(60_000, idleTTLMs > 0 ? idleTTLMs / 4 : 60_000)`, or if none match
-    ///   and `eligible.count >= 2`, the oldest half (`eligible.count / 2`).
+    /// - On warning pressure: returns only eligible tabs idle for at least `idleTTLMs`.
+    ///   With idle reaping disabled (`idleTTLMs == 0`), a warning reaps nothing.
     public func selectMemoryPressureTabsToReap(
         tabs: [TabActivitySnapshot],
         nowMs: UInt64,
         critical: Bool
     ) -> [String] {
         let eligible = tabs
-            .filter { !$0.isVisible && !$0.isBusy }
+            .filter { !$0.isProtected }
             .sorted(by: Self.oldestFirst)
 
         if critical {
             return eligible.map(\.tabId)
         }
-
-        let quarterTTL = idleTTLMs > 0 ? idleTTLMs / 4 : 60_000
-        let warningThresholdMs = min(60_000, quarterTTL)
-
-        let aged = eligible.filter { tab in
-            nowMs >= tab.lastActiveAtMs && (nowMs - tab.lastActiveAtMs) >= warningThresholdMs
-        }
-        if !aged.isEmpty {
-            return aged.map(\.tabId)
-        }
-        if eligible.count >= 2 {
-            return Array(eligible.prefix(eligible.count / 2)).map(\.tabId)
-        }
-        return []
+        guard idleTTLMs > 0 else { return [] }
+        return eligible
+            .filter { nowMs >= $0.lastActiveAtMs && (nowMs - $0.lastActiveAtMs) >= idleTTLMs }
+            .map(\.tabId)
     }
 
     private static func oldestFirst(_ lhs: TabActivitySnapshot, _ rhs: TabActivitySnapshot) -> Bool {
@@ -334,6 +335,10 @@ public struct LaunchAgentConfig: Equatable, Sendable {
     }
 
     /// Renders a valid Apple property list XML document for the `town.vapor.browser` LaunchAgent.
+    ///
+    /// `KeepAlive` is unconditionally `true`: launchd restarts the daemon after any exit, including
+    /// a clean one (an update installed on quit, or a quit that got past the daemon). Stop it with
+    /// `vapor-browser service uninstall` or `launchctl bootout`.
     public static func renderPlistXML(
         binaryPath: String,
         listen: String = "127.0.0.1:7846",
@@ -377,10 +382,7 @@ public struct LaunchAgentConfig: Equatable, Sendable {
             <key>RunAtLoad</key>
             <true/>
             <key>KeepAlive</key>
-            <dict>
-                <key>SuccessfulExit</key>
-                <false/>
-            </dict>
+            <true/>
             <key>StandardOutPath</key>
             <string>\(escapedLog)</string>
             <key>StandardErrorPath</key>

@@ -21,7 +21,7 @@ final class LoginHandoffTests: XCTestCase {
             }
             XCTAssertEqual(try result.get(), expected)
             XCTAssertEqual(commands, [
-                .openTab(url: "https://example.invalid/login", profile: "work", ephemeral: false),
+                .openTab(url: "https://example.invalid/login", profile: "work", ephemeral: false, keepOpenOnTimeout: true),
                 .showWindow(tabId: "tab_7", visible: true, message: "Sign in", wait: true),
             ])
             XCTAssertEqual(timeouts, [30, 3600])

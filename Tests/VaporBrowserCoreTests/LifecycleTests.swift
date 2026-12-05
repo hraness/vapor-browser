@@ -6,8 +6,8 @@ final class LifecycleTests: XCTestCase {
     // MARK: - Version
 
     func testCentralizedVersionConstant() {
-        XCTAssertEqual(VaporBrowserVersion.current, "0.4.3")
-        XCTAssertEqual(VaporBrowserVersion.buildNumber, "9")
+        XCTAssertEqual(VaporBrowserVersion.current, "0.4.4")
+        XCTAssertEqual(VaporBrowserVersion.buildNumber, "10")
     }
 
     // MARK: - TabReaperPolicy
@@ -97,39 +97,56 @@ final class LifecycleTests: XCTestCase {
     }
 
     func testSelectMemoryPressureTabsToReapWarningVsCritical() {
-        let policy = TabReaperPolicy(maxTabs: 16, idleTTLMs: 30 * 60 * 1000) // quarter = 450s, min(60s, 450s) = 60s
+        let policy = TabReaperPolicy(maxTabs: 16, idleTTLMs: 60_000)
         let tabs = [
             TabActivitySnapshot(tabId: "tab_vis", lastActiveAtMs: 1_000, isVisible: true, isBusy: false),
             TabActivitySnapshot(tabId: "tab_busy", lastActiveAtMs: 1_000, isVisible: false, isBusy: true),
             TabActivitySnapshot(tabId: "tab_old_1", lastActiveAtMs: 10_000, isVisible: false, isBusy: false),
-            TabActivitySnapshot(tabId: "tab_old_2", lastActiveAtMs: 20_000, isVisible: false, isBusy: false),
+            TabActivitySnapshot(tabId: "tab_old_2", lastActiveAtMs: 30_000, isVisible: false, isBusy: false),
+            TabActivitySnapshot(tabId: "tab_mid", lastActiveAtMs: 50_000, isVisible: false, isBusy: false),
             TabActivitySnapshot(tabId: "tab_recent", lastActiveAtMs: 90_000, isVisible: false, isBusy: false),
         ]
 
-        // Warning at nowMs=100_000: threshold is 60_000ms -> tab_old_1 (90s) and tab_old_2 (80s) match.
+        // Warning at nowMs=100_000: only tabs idle for the full TTL (60s) -> tab_old_1 (90s), tab_old_2 (70s).
         let warnAged = policy.selectMemoryPressureTabsToReap(tabs: tabs, nowMs: 100_000, critical: false)
         XCTAssertEqual(warnAged, ["tab_old_1", "tab_old_2"])
 
-        // Critical at nowMs=100_000: ALL eligible (!visible && !busy) sorted oldest first.
+        // Critical at nowMs=100_000: ALL unprotected tabs sorted oldest first.
         let critical = policy.selectMemoryPressureTabsToReap(tabs: tabs, nowMs: 100_000, critical: true)
-        XCTAssertEqual(critical, ["tab_old_1", "tab_old_2", "tab_recent"])
+        XCTAssertEqual(critical, ["tab_old_1", "tab_old_2", "tab_mid", "tab_recent"])
 
-        // Warning fallback when NO tab exceeds threshold: oldest half (floor(eligible.count / 2)).
+        // A warning never falls back to evicting recently used tabs.
         let freshTabs = [
-            TabActivitySnapshot(tabId: "tab_4", lastActiveAtMs: 99_400, isVisible: false, isBusy: false),
-            TabActivitySnapshot(tabId: "tab_1", lastActiveAtMs: 99_100, isVisible: false, isBusy: false),
-            TabActivitySnapshot(tabId: "tab_3", lastActiveAtMs: 99_300, isVisible: false, isBusy: false),
-            TabActivitySnapshot(tabId: "tab_2", lastActiveAtMs: 99_200, isVisible: false, isBusy: false),
+            TabActivitySnapshot(tabId: "tab_4", lastActiveAtMs: 99_400),
+            TabActivitySnapshot(tabId: "tab_1", lastActiveAtMs: 99_100),
+            TabActivitySnapshot(tabId: "tab_3", lastActiveAtMs: 99_300),
+            TabActivitySnapshot(tabId: "tab_2", lastActiveAtMs: 99_200),
         ]
-        let warnHalf = policy.selectMemoryPressureTabsToReap(tabs: freshTabs, nowMs: 100_000, critical: false)
-        XCTAssertEqual(warnHalf, ["tab_1", "tab_2"])
+        XCTAssertEqual(policy.selectMemoryPressureTabsToReap(tabs: freshTabs, nowMs: 100_000, critical: false), [])
 
-        // Single fresh eligible tab under warning -> [].
-        let singleFresh = [TabActivitySnapshot(tabId: "tab_only", lastActiveAtMs: 99_500)]
-        XCTAssertEqual(
-            policy.selectMemoryPressureTabsToReap(tabs: singleFresh, nowMs: 100_000, critical: false),
-            []
-        )
+        // With idle reaping disabled, a warning reaps nothing; critical still reclaims.
+        let noTTL = TabReaperPolicy(maxTabs: 16, idleTTLMs: 0)
+        XCTAssertEqual(noTTL.selectMemoryPressureTabsToReap(tabs: tabs, nowMs: 10_000_000, critical: false), [])
+        XCTAssertEqual(noTTL.selectMemoryPressureTabsToReap(tabs: tabs, nowMs: 100_000, critical: true).count, 4)
+    }
+
+    func testMinimizedAndHandoffTabsAreNeverReapedOrEvicted() {
+        let policy = TabReaperPolicy(maxTabs: 3, idleTTLMs: 1_000)
+        let tabs = [
+            TabActivitySnapshot(tabId: "tab_min", lastActiveAtMs: 0, isMiniaturized: true),
+            TabActivitySnapshot(tabId: "tab_handoff", lastActiveAtMs: 0, hasActiveHandoff: true),
+            TabActivitySnapshot(tabId: "tab_idle", lastActiveAtMs: 10),
+        ]
+        XCTAssertTrue(tabs[0].isProtected)
+        XCTAssertTrue(tabs[1].isProtected)
+        XCTAssertFalse(tabs[2].isProtected)
+        XCTAssertEqual(policy.selectIdleTabsToReap(tabs: tabs, nowMs: 1_000_000), ["tab_idle"])
+        XCTAssertEqual(policy.selectMemoryPressureTabsToReap(tabs: tabs, nowMs: 1_000_000, critical: true), ["tab_idle"])
+        XCTAssertEqual(policy.selectMemoryPressureTabsToReap(tabs: tabs, nowMs: 1_000_000, critical: false), ["tab_idle"])
+        XCTAssertEqual(policy.selectEvictionCandidate(tabs: tabs), "tab_idle")
+        XCTAssertNil(policy.selectEvictionCandidate(tabs: Array(tabs.prefix(2)) + [
+            TabActivitySnapshot(tabId: "tab_busy", lastActiveAtMs: 0, isBusy: true),
+        ]))
     }
 
     // MARK: - ProfileIndexStore
@@ -289,8 +306,9 @@ final class LifecycleTests: XCTestCase {
         XCTAssertEqual(dict["StandardOutPath"] as? String, specialLog)
         XCTAssertEqual(dict["StandardErrorPath"] as? String, specialLog)
 
-        let keepAlive = dict["KeepAlive"] as? [String: Any]
-        XCTAssertEqual(keepAlive?["SuccessfulExit"] as? Bool, false)
+        // launchd restarts the daemon after any exit, including a clean one (an update installed
+        // on quit). `SuccessfulExit = false` left it down after an exit 0.
+        XCTAssertEqual(dict["KeepAlive"] as? Bool, true)
 
         let args = dict["ProgramArguments"] as? [String]
         XCTAssertEqual(args, [

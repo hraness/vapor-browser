@@ -20,6 +20,8 @@ struct HTTPResponse: Sendable {
     var corsOrigin: String?
     /// Challenge sent with a 401.
     var wwwAuthenticate: String?
+    /// Methods a 405 route accepts.
+    var allow: String?
 
     static func json(_ data: Data, status: Int = 200, reason: String = "OK") -> HTTPResponse {
         HTTPResponse(statusCode: status, reasonPhrase: reason, contentType: "application/json; charset=utf-8", body: data)
@@ -53,6 +55,9 @@ struct HTTPResponse: Sendable {
         if let wwwAuthenticate {
             head += "WWW-Authenticate: \(wwwAuthenticate)\r\n"
         }
+        if let allow {
+            head += "Allow: \(allow)\r\n"
+        }
         head += "Connection: close\r\n"
         head += "\r\n"
         var data = Data(head.utf8)
@@ -78,6 +83,11 @@ final class VaporHttpServer: @unchecked Sendable {
     private let admission: RequestAdmission
     private let queue = DispatchQueue(label: "vapor-browser.http-server", qos: .userInitiated)
     private var listener: NWListener?
+    /// Open connections. Only touched on `queue`.
+    private var activeConnections = 0
+    /// Connections beyond this are answered 503 and closed. A handoff can hold one open for an
+    /// hour, so the cap is generous, but it bounds what a flood of idle sockets can pin.
+    static let maxConcurrentConnections = 64
 
     init(
         host: String = VaporHttpServer.defaultHost,
@@ -143,24 +153,50 @@ final class VaporHttpServer: @unchecked Sendable {
 
     /// Per-connection receive state. Only touched on `queue`.
     private final class ConnectionState: @unchecked Sendable {
+        /// Bytes received before the head was complete.
         var buffer = Data()
         var head: HTTPRequestHead?
+        /// Reads the body incrementally once the head is admitted; later packets go straight here.
+        var body: HTTPBodyReader?
+
         /// Set once a response has been chosen, so the read deadline and late data are ignored.
         var finished = false
         /// The read deadline. Cancelled as soon as the request is answered or handed to a route.
         var deadline: DispatchWorkItem?
+        /// The shorter deadline for the request line and headers. Cancelled once the head parses.
+        var headDeadline: DispatchWorkItem?
 
         func settle() {
             finished = true
             buffer = Data()
             deadline?.cancel()
             deadline = nil
+            headDeadline?.cancel()
+            headDeadline = nil
         }
+    }
+
+    /// Whether a response finished writing. Only touched on `queue`.
+    private final class SendState: @unchecked Sendable {
+        var done = false
+    }
+
+    /// Whether a connection still counts toward `activeConnections`. Only touched on `queue`.
+    private final class ConnectionSlot: @unchecked Sendable {
+        var held = true
     }
 
     /// How long a client has to deliver a complete request. Responses may take far longer (a
     /// handoff waits for a person); this bounds only the time we hold a half-sent request.
     private static let requestReadTimeout: TimeInterval = 30
+
+    /// How long a client has to send the request line and headers. Every real client sends them
+    /// at once; a connection that trickles them only holds a slot.
+    private static let headReadTimeout: TimeInterval = 5
+
+    /// How long a response may take to be written. A peer that stops reading is disconnected
+    /// instead of holding its connection (and its slot) open.
+    private static let sendTimeout: TimeInterval = 60
 
     /// How long a refused upload is read and thrown away before the connection is closed. Closing
     /// while the client is still sending resets the connection, and the client never sees the 401
@@ -168,8 +204,29 @@ final class VaporHttpServer: @unchecked Sendable {
     private static let refusalDrainTimeout: TimeInterval = 1
 
     private func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: queue)
+        guard activeConnections < Self.maxConcurrentConnections else {
+            connection.start(queue: queue)
+            sendResponse(
+                .error(status: 503, reason: "Service Unavailable", message: "Too many open connections; retry shortly"),
+                on: connection
+            )
+            return
+        }
         let state = ConnectionState()
+        let slot = ConnectionSlot()
+        activeConnections += 1
+        // The handler owns `slot`, so the count is released even after `state` is gone.
+        connection.stateUpdateHandler = { [weak self] newState in
+            switch newState {
+            case .cancelled, .failed:
+                guard let self, slot.held else { return }
+                slot.held = false
+                self.activeConnections -= 1
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
         // Weak captures: an answered request must not be kept alive until its deadline passes.
         let deadline = DispatchWorkItem { [weak self, weak state, weak connection] in
             guard let self, let state, let connection, !state.finished else { return }
@@ -181,6 +238,16 @@ final class VaporHttpServer: @unchecked Sendable {
         }
         state.deadline = deadline
         queue.asyncAfter(deadline: .now() + Self.requestReadTimeout, execute: deadline)
+        let headDeadline = DispatchWorkItem { [weak self, weak state, weak connection] in
+            guard let self, let state, let connection, !state.finished, state.head == nil else { return }
+            self.finish(
+                state,
+                with: .error(status: 408, reason: "Request Timeout", message: "Request headers were not received in time"),
+                on: connection
+            )
+        }
+        state.headDeadline = headDeadline
+        queue.asyncAfter(deadline: .now() + Self.headReadTimeout, execute: headDeadline)
         receiveHTTPRequest(on: connection, state: state)
     }
 
@@ -196,55 +263,80 @@ final class VaporHttpServer: @unchecked Sendable {
                 connection.cancel()
                 return
             }
+            // 2. After the head, each packet goes straight to the incremental body reader.
+            if state.head != nil {
+                self.feedBody(data ?? Data(), on: connection, state: state, isComplete: isComplete)
+                return
+            }
             if let data, !data.isEmpty {
                 state.buffer.append(data)
             }
 
             // 1. Decide from the head alone. A refused request is answered before its body is read.
-            if state.head == nil {
-                switch HTTPRequestHead.parse(state.buffer) {
-                case .incomplete:
-                    self.continueOrFail(connection: connection, state: state, isComplete: isComplete)
-                    return
-                case .invalid(let status, let reason, let message):
-                    self.finish(state, with: .error(status: status, reason: reason, message: message), on: connection)
-                    return
-                case .head(let head):
-                    if let refusal = self.refusal(for: head) {
-                        let unreadBody = !isComplete && Self.expectsMoreBody(after: state.buffer, head: head)
-                        state.settle()
-                        if unreadBody {
-                            self.sendThenDrain(refusal, on: connection)
-                        } else {
-                            self.sendResponse(refusal, on: connection)
-                        }
-                        return
-                    }
-                    state.head = head
-                    if head.headers["expect"]?.lowercased() == "100-continue" {
-                        connection.send(
-                            content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8),
-                            completion: .contentProcessed { _ in }
-                        )
-                    }
-                }
-            }
-            guard let head = state.head else { return }
-
-            // 2. Collect the body of an admitted request.
-            switch Self.parseBody(from: state.buffer, head: head) {
+            switch HTTPRequestHead.parse(state.buffer) {
             case .incomplete:
                 self.continueOrFail(connection: connection, state: state, isComplete: isComplete)
-            case .invalid(let reason):
-                self.finish(state, with: .error(status: 400, reason: "Bad Request", message: reason), on: connection)
-            case .complete(let body):
-                state.settle()
-                let request = HTTPRequest(method: head.method, path: head.path, headers: head.headers, body: body)
-                Task {
-                    var response = await self.route(request)
-                    response.corsOrigin = self.admission.corsOrigin(for: request.headers)
-                    self.sendResponse(response, on: connection)
+                return
+            case .invalid(let status, let reason, let message):
+                self.finish(state, with: .error(status: status, reason: reason, message: message), on: connection)
+                return
+            case .head(let head):
+                if let refusal = self.refusal(for: head) {
+                    let unreadBody = !isComplete && Self.expectsMoreBody(after: state.buffer, head: head)
+                    state.settle()
+                    if unreadBody {
+                        self.sendThenDrain(refusal, on: connection)
+                    } else {
+                        self.sendResponse(refusal, on: connection)
+                    }
+                    return
                 }
+                let framing: HTTPBodyReader.Framing
+                switch HTTPBodyReader.framing(headers: head.headers) {
+                case .failure(let problem):
+                    self.finish(state, with: .error(status: problem.status, reason: problem.reason, message: problem.message), on: connection)
+                    return
+                case .success(let value):
+                    framing = value
+                }
+                state.head = head
+                state.headDeadline?.cancel()
+                state.headDeadline = nil
+                state.body = HTTPBodyReader(framing: framing)
+                if head.headers["expect"]?.lowercased() == "100-continue" {
+                    connection.send(
+                        content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8),
+                        completion: .contentProcessed { _ in }
+                    )
+                }
+                let leftover = Data(state.buffer[(state.buffer.startIndex + head.bodyOffset)...])
+                state.buffer = Data()
+                self.feedBody(leftover, on: connection, state: state, isComplete: isComplete)
+            }
+        }
+    }
+
+    private func feedBody(_ data: Data, on connection: NWConnection, state: ConnectionState, isComplete: Bool) {
+        guard let head = state.head, var reader = state.body else { return }
+        let progress = reader.consume(data)
+        state.body = reader
+        switch progress {
+        case .needMore:
+            if isComplete {
+                finish(state, with: .error(status: 400, reason: "Bad Request", message: "Incomplete HTTP request"), on: connection)
+            } else {
+                receiveHTTPRequest(on: connection, state: state)
+            }
+        case .invalid(let status, let reason, let message):
+            finish(state, with: .error(status: status, reason: reason, message: message), on: connection)
+        case .complete(let body):
+            state.settle()
+            state.body = nil
+            let request = HTTPRequest(method: head.method, path: head.path, headers: head.headers, body: body)
+            Task {
+                var response = await self.route(request)
+                response.corsOrigin = self.admission.corsOrigin(for: request.headers)
+                self.sendResponse(response, on: connection)
             }
         }
     }
@@ -316,7 +408,14 @@ final class VaporHttpServer: @unchecked Sendable {
 
     private func sendResponse(_ response: HTTPResponse, on connection: NWConnection) {
         let payload = response.serialize()
+        let sent = SendState()
+        queue.asyncAfter(deadline: .now() + Self.sendTimeout) { [weak connection] in
+            // The peer stopped reading: give the slot back.
+            guard !sent.done else { return }
+            connection?.cancel()
+        }
         connection.send(content: payload, completion: .contentProcessed { _ in
+            sent.done = true
             connection.cancel()
         })
     }
@@ -373,6 +472,12 @@ final class VaporHttpServer: @unchecked Sendable {
             }
             return .json(responseData)
 
+        case (_, "/mcp"):
+            // Streamable HTTP without a server-to-client stream: GET (and anything else) is 405.
+            var response = HTTPResponse.error(status: 405, reason: "Method Not Allowed", message: "Use POST for /mcp")
+            response.allow = "POST"
+            return response
+
         case ("POST", "/rpc"):
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -393,94 +498,6 @@ final class VaporHttpServer: @unchecked Sendable {
         }
     }
 
-    // MARK: - HTTP/1.1 Body
-
-    private enum BodyResult {
-        case incomplete
-        case complete(Data)
-        case invalid(String)
-    }
-
-    private static let maxRequestBytes = 32 * 1024 * 1024
-
-    private static func parseBody(from data: Data, head: HTTPRequestHead) -> BodyResult {
-        if data.count > maxRequestBytes {
-            return .invalid("Request exceeds maximum size")
-        }
-        let rawBody = data.subdata(in: data.index(data.startIndex, offsetBy: head.bodyOffset)..<data.endIndex)
-
-        if let transferEncoding = head.headers["transfer-encoding"],
-           transferEncoding.lowercased().contains("chunked")
-        {
-            switch decodeChunkedBody(rawBody) {
-            case .incomplete:
-                return .incomplete
-            case .invalid(let msg):
-                return .invalid(msg)
-            case .complete(let decoded):
-                return .complete(decoded)
-            }
-        }
-
-        if let lengthStr = head.headers["content-length"] {
-            guard let expectedLength = Int(lengthStr), expectedLength >= 0 else {
-                return .invalid("Invalid Content-Length header")
-            }
-            guard expectedLength <= maxRequestBytes else {
-                return .invalid("Request exceeds maximum size")
-            }
-            if rawBody.count < expectedLength {
-                return .incomplete
-            }
-            return .complete(Data(rawBody.prefix(expectedLength)))
-        }
-
-        return .complete(rawBody)
-    }
-
-    private enum ChunkedParseResult {
-        case incomplete
-        case complete(Data)
-        case invalid(String)
-    }
-
-    private static func decodeChunkedBody(_ data: Data) -> ChunkedParseResult {
-        var result = Data()
-        var offset = data.startIndex
-        let crlf = Data("\r\n".utf8)
-
-        while true {
-            guard let lineEnd = data.range(of: crlf, in: offset..<data.endIndex) else {
-                return .incomplete
-            }
-            let sizeData = data.subdata(in: offset..<lineEnd.lowerBound)
-            guard let sizeLine = String(data: sizeData, encoding: .utf8) else {
-                return .invalid("Invalid chunk size encoding")
-            }
-            let sizeHex = sizeLine.split(separator: ";", maxSplits: 1).first
-                .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-            guard let chunkSize = Int(sizeHex, radix: 16), chunkSize >= 0 else {
-                return .invalid("Malformed chunk size '\(sizeHex)'")
-            }
-
-            let chunkStart = lineEnd.upperBound
-            if chunkSize == 0 {
-                // Terminal chunk followed by trailing CRLF (or trailers + CRLF).
-                if data.endIndex - chunkStart < 2 {
-                    return .incomplete
-                }
-                return .complete(result)
-            }
-
-            guard let chunkEnd = data.index(chunkStart, offsetBy: chunkSize, limitedBy: data.endIndex),
-                  let nextOffset = data.index(chunkEnd, offsetBy: 2, limitedBy: data.endIndex)
-            else {
-                return .incomplete
-            }
-            result.append(data[chunkStart..<chunkEnd])
-            offset = nextOffset
-        }
-    }
 }
 
 /// Parses `host:port` or `http://host:port` into `(host, port)`.

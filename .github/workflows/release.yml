@@ -1,11 +1,18 @@
 name: Release
 
+# Releases run only after CI passes on a push to main, never in parallel with it, and never from a
+# tag push (a tag trigger raced a duplicate v0.4.1 release). A version bump in
+# Sources/VaporBrowserCore/Lifecycle.swift whose tag does not exist yet is released once.
+#
+# Nothing is skipped forever: the gate is "tag vX.Y.Z does not exist", not "this commit bumped the
+# version". If CI fails on the bump commit, or a newer commit lands before this run starts, the next
+# push to main whose CI passes releases the still-unreleased version. A push that only touches
+# docs/** does not run CI and so does not release; re-run CI on main or use workflow_dispatch.
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v*'
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -17,7 +24,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-main
   cancel-in-progress: false
 
 jobs:
@@ -25,25 +32,34 @@ jobs:
     name: Plan Release
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Only a successful CI run for a push to main in this repository (never a fork PR whose
+    # branch happens to be named main), or a manual run dispatched on main.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     outputs:
       should_release: ${{ steps.gate.outputs.should_release }}
       version: ${{ steps.gate.outputs.version }}
       build_number: ${{ steps.gate.outputs.build_number }}
       tag: ${{ steps.gate.outputs.tag }}
     steps:
-      - name: Checkout
+      - name: Checkout the commit CI verified
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Determine release version and gate
         id: gate
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          CI_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          MAIN_SHA: ${{ github.sha }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_VERSION}" ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_VERSION}" ]]; then
             VER="${INPUT_VERSION#v}"
           else
             VER="$(sed -nE 's/^[[:space:]]*public[[:space:]]+static[[:space:]]+let[[:space:]]+current[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Sources/VaporBrowserCore/Lifecycle.swift | head -n 1)"
@@ -57,14 +73,23 @@ jobs:
           TAG="v${VER}"
           SHOULD_RELEASE="true"
 
-          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
-            EXISTING_TAG="$(git ls-remote --tags origin "refs/tags/${TAG}")"
-            if [[ -n "${EXISTING_TAG}" ]]; then
-              echo "Tag ${TAG} already exists on origin; skipping release build."
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_run" ]]; then
+            # The shared release workflow builds and tags github.sha (the current main). Release
+            # only when that is the commit CI just verified; otherwise the newer commit's own CI
+            # run releases (the tag gate below still holds for it).
+            if [[ "${CI_HEAD_SHA}" != "${MAIN_SHA}" ]]; then
+              echo "main moved from ${CI_HEAD_SHA} to ${MAIN_SHA}; the newer commit's CI run will release."
               SHOULD_RELEASE="false"
-            else
-              echo "Tag ${TAG} does not exist yet; triggering automatic release."
             fi
+          fi
+
+          # Every trigger, manual ones included, releases a version at most once.
+          EXISTING_TAG="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+          if [[ -n "${EXISTING_TAG}" ]]; then
+            echo "Tag ${TAG} already exists on origin; skipping release build."
+            SHOULD_RELEASE="false"
+          elif [[ "${SHOULD_RELEASE}" == "true" ]]; then
+            echo "Tag ${TAG} does not exist yet; releasing ${CI_HEAD_SHA:-${MAIN_SHA}}."
           fi
 
           BUILD_NUM="$(sed -nE 's/^[[:space:]]*public[[:space:]]+static[[:space:]]+let[[:space:]]+buildNumber[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Sources/VaporBrowserCore/Lifecycle.swift | head -n 1)"
@@ -80,7 +105,7 @@ jobs:
     name: Build, Sign & Release macOS App Bundle
     needs: plan
     if: needs.plan.outputs.should_release == 'true'
-    uses: hraness/.github/.github/workflows/macos-swiftpm-release.yml@main
+    uses: hraness/.github/.github/workflows/macos-swiftpm-release.yml@663ac2727d14a67b649cc7c745a658ce632e0ef5 # main
     with:
       app_name: VaporBrowser
       bundle_script: scripts/bundle-app.sh
