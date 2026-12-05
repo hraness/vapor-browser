@@ -210,6 +210,24 @@ public struct McpResponse: Codable, Equatable, Sendable {
     public static func failure(id: JSONRPCId?, error: McpError) -> McpResponse {
         McpResponse(id: id, result: nil, error: error)
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case jsonrpc, id, result, error
+    }
+
+    /// A JSON-RPC 2.0 response always carries `id`; it is `null` when the request's id could not be
+    /// read (a parse error or an invalid request).
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(jsonrpc, forKey: .jsonrpc)
+        if let id {
+            try container.encode(id, forKey: .id)
+        } else {
+            try container.encodeNil(forKey: .id)
+        }
+        try container.encodeIfPresent(result, forKey: .result)
+        try container.encodeIfPresent(error, forKey: .error)
+    }
 }
 
 public struct McpToolDefinition: Codable, Equatable, Sendable {
@@ -426,7 +444,7 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
         ),
         McpToolDefinition(
             name: "browser_screenshot",
-            description: "Capture a PNG screenshot of the target tab, optionally saving to a file path or overlaying @eN ref badges.",
+            description: "Capture a PNG screenshot of the target tab, optionally overlaying @eN ref badges. The image is returned in the response; the daemon never writes files.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -436,7 +454,7 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
                     ]),
                     "path": .object([
                         "type": .string("string"),
-                        "description": .string("Optional local file path to write the PNG screenshot."),
+                        "description": .string("Optional file path for the PNG on the machine running the `vapor-browser mcp` stdio bridge, which writes it there. The daemon itself never writes files and ignores this over HTTP."),
                     ]),
                     "annotate": .object([
                         "type": .string("boolean"),
@@ -592,7 +610,10 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
 public enum DaemonCommand: Codable, Equatable, Sendable {
     case health
     case listTabs(profile: String?)
-    case openTab(url: String, profile: String?, ephemeral: Bool? = nil)
+    /// `keepOpenOnTimeout`: when the page is still loading after the timeout, return the tab instead
+    /// of closing it (used by `login`, which shows the window either way). A load that fails is
+    /// always closed.
+    case openTab(url: String, profile: String?, ephemeral: Bool? = nil, keepOpenOnTimeout: Bool? = nil)
     case navigate(tabId: String, url: String)
     case snapshot(tabId: String, selector: String? = nil, maxElements: Int? = nil)
     case click(tabId: String, ref: String, epoch: UInt64)
@@ -738,6 +759,7 @@ public protocol BrowserEngine: Sendable {
     func listTabs(profile: String?) async throws -> [BrowserTabInfo]
     func openTab(url: String, profile: String?) async throws -> BrowserTabInfo
     func openTab(url: String, profile: String?, ephemeral: Bool) async throws -> BrowserTabInfo
+    func openTab(url: String, profile: String?, ephemeral: Bool, keepOpenOnTimeout: Bool) async throws -> BrowserTabInfo
     func navigate(tabId: String, url: String) async throws -> BrowserTabInfo
     func snapshot(tabId: String) async throws -> PageSnapshot
     func snapshot(tabId: String, selector: String?, maxElements: Int?) async throws -> PageSnapshot
@@ -761,6 +783,10 @@ public protocol BrowserEngine: Sendable {
 public extension BrowserEngine {
     func openTab(url: String, profile: String?, ephemeral: Bool) async throws -> BrowserTabInfo {
         try await openTab(url: url, profile: profile)
+    }
+
+    func openTab(url: String, profile: String?, ephemeral: Bool, keepOpenOnTimeout: Bool) async throws -> BrowserTabInfo {
+        try await openTab(url: url, profile: profile, ephemeral: ephemeral)
     }
 
     func snapshot(tabId: String, selector: String?, maxElements: Int?) async throws -> PageSnapshot {
@@ -924,7 +950,7 @@ public struct McpDispatcher: Sendable {
             case .listTabs(let profile):
                 let tabs = try await engine.listTabs(profile: profile)
                 return .success(try JSONValue.fromEncodable(tabs))
-            case .openTab(let url, let profile, let ephemeral):
+            case .openTab(let url, let profile, let ephemeral, let keepOpenOnTimeout):
                 let isEphemeral = ephemeral ?? false
                 if isEphemeral,
                    let profile,
@@ -932,7 +958,10 @@ public struct McpDispatcher: Sendable {
                 {
                     return .failure("Cannot specify both 'profile' and 'ephemeral: true'; they are mutually exclusive.")
                 }
-                let tab = try await engine.openTab(url: url, profile: profile, ephemeral: isEphemeral)
+                let tab = try await engine.openTab(
+                    url: url, profile: profile, ephemeral: isEphemeral,
+                    keepOpenOnTimeout: keepOpenOnTimeout ?? false
+                )
                 return .success(try JSONValue.fromEncodable(tab))
             case .navigate(let tabId, let url):
                 let tab = try await engine.navigate(tabId: tabId, url: url)
@@ -952,8 +981,9 @@ public struct McpDispatcher: Sendable {
             case .eval(let tabId, let expression):
                 let res = try await engine.eval(tabId: tabId, expression: expression)
                 return .success(try JSONValue.fromEncodable(res))
-            case .screenshot(let tabId, let path, let annotate):
-                let res = try await engine.screenshot(tabId: tabId, path: path, annotate: annotate)
+            case .screenshot(let tabId, _, let annotate):
+                // The daemon never writes files; the CLI saves `--out` locally.
+                let res = try await engine.screenshot(tabId: tabId, path: nil, annotate: annotate)
                 return .success(try JSONValue.fromEncodable(res))
             case .press(let tabId, let key):
                 let msg = try await engine.press(tabId: tabId, key: key)
@@ -1106,12 +1136,14 @@ public struct McpDispatcher: Sendable {
             let tabId = try requireString(args, "tabId")
             let path = args["path"]?.stringValue
             let annotate = args["annotate"]?.boolValue ?? false
-            let res = try await engine.screenshot(tabId: tabId, path: path, annotate: annotate)
+            // The daemon never writes files: `vapor-browser mcp` strips `path` and saves the image
+            // on its own machine. A path that reaches the daemon is reported, not written.
+            let res = try await engine.screenshot(tabId: tabId, path: nil, annotate: annotate)
             var blocks: [McpContentBlock] = [
                 .image(base64Data: res.base64Data, mimeType: res.mimeType),
             ]
-            if let savedPath = res.savedPath {
-                blocks.append(.text("Saved screenshot to \(savedPath)"))
+            if let path, !path.isEmpty {
+                blocks.append(.text("Not saved to \(path): the daemon does not write files. Save the image from this response, or call through `vapor-browser mcp`, which writes `path` on your machine."))
             }
             return McpCallToolResult(content: blocks)
 

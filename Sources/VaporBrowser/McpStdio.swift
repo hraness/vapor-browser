@@ -37,6 +37,8 @@ enum McpStdio {
             }
 
             let requestData = Data(trimmed.utf8)
+            // A screenshot `path` is written here, on the agent's machine, never by the daemon.
+            let localScreenshot = McpClientScreenshot.extractPath(from: requestData)
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -44,7 +46,7 @@ enum McpStdio {
             if let token = daemonAuthToken() {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
-            request.httpBody = requestData
+            request.httpBody = localScreenshot?.forwarded ?? requestData
 
             do {
                 let (data, response) = try await session.data(for: request)
@@ -62,7 +64,11 @@ enum McpStdio {
                         continue
                     }
                 }
-                writeStdoutLine(data)
+                if let localScreenshot {
+                    writeStdoutLine(McpClientScreenshot.saveImage(response: data, to: localScreenshot.path, write: writeLocalFile))
+                } else {
+                    writeStdoutLine(data)
+                }
             } catch {
                 logStderr("Failed to forward MCP request to \(mcpEndpoint): \(error.localizedDescription)")
                 writeErrorResponse(
@@ -92,7 +98,9 @@ enum McpStdio {
                 if trimmed.isEmpty {
                     continue
                 }
-                let payload = Data(trimmed.utf8)
+                let original = Data(trimmed.utf8)
+                let localScreenshot = McpClientScreenshot.extractPath(from: original)
+                let payload = localScreenshot?.forwarded ?? original
                 let semaphore = DispatchSemaphore(value: 0)
                 let box = ResponseBox()
 
@@ -103,7 +111,11 @@ enum McpStdio {
                 semaphore.wait()
 
                 if let reply = box.data, !reply.isEmpty {
-                    writeStdoutLine(reply)
+                    if let localScreenshot {
+                        writeStdoutLine(McpClientScreenshot.saveImage(response: reply, to: localScreenshot.path, write: writeLocalFile))
+                    } else {
+                        writeStdoutLine(reply)
+                    }
                 }
             }
 
@@ -114,6 +126,12 @@ enum McpStdio {
         }
 
         app.run()
+    }
+
+    private static func writeLocalFile(_ data: Data, _ path: String) throws {
+        let fileURL = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: fileURL, options: .atomic)
     }
 
     private static func writeStdoutLine(_ data: Data) {

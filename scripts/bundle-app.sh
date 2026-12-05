@@ -167,6 +167,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <string>xGTS/XMx40zx4cg4pYuaosFSzpG27wYBP2C+2ik7i44=</string>
     <key>SUEnableAutomaticChecks</key>
     <true/>
+    <key>SUAutomaticallyUpdate</key>
+    <true/>
 </dict>
 </plist>
 EOF

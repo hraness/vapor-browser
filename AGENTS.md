@@ -16,6 +16,12 @@
   ```bash
   swift test
   ```
+- Daemon checks start a private daemon on a free port with a temporary `HOME`; they never touch the daemon on 7846:
+  ```bash
+  python3 scripts/test-login-handoff.py "$(swift build --show-bin-path)/vapor-browser"
+  python3 scripts/test-daemon-profiles.py "$(swift build --show-bin-path)/vapor-browser"
+  python3 scripts/test-daemon-hardening.py "$(swift build --show-bin-path)/vapor-browser"
+  ```
 
 ## Daemon request admission
 
@@ -41,3 +47,18 @@
 
 - `scripts/check-budgets.sh` strictly compiles and discovers every XCTest case, then measures native execution separately from SwiftPM package planning. The Foundation core retains its 6,000 ms limit; cold AppKit/WebKit tests have a separate required 10,000 ms limit in the same CI job.
 - The runner uses the active build directory, verifies every discovered case starts and passes exactly once, and rejects missing, duplicate, skipped, foreign or unsupported test identities. Neither group may be omitted. Runner regression tests are required by the same gate. Adopting Swift Testing requires an intentional runner migration; unsupported identifiers fail closed.
+
+## Daemon safety rules
+
+- Pages may only move a tab's main frame (links, `location`, `window.open`, `target="_blank"`) to `http:`/`https:` (and `about:blank`). `WebNavigationPolicy` in `Sources/VaporBrowserCore/DaemonPolicy.swift` decides; only loads the agent asks for (`open`, `navigate`) are exempt.
+- The daemon never writes files a caller names. Screenshot `path` is saved by the client (`vapor-browser screenshot --out`, or the `vapor-browser mcp` bridge).
+- Tabs that are visible, minimized, or in an active handoff are never reaped or evicted. A memory *warning* only reclaims tabs idle past the idle TTL.
+- A person's Quit (⌘Q) hides windows; only signals, logout/restart and Sparkle's relaunch stop the daemon. The LaunchAgent uses `KeepAlive = true`.
+- Sparkle never runs in a copy bundled inside another app (for example `Vapor.app/Contents/Helpers/VaporBrowser.app`); the parent app updates it.
+
+## Releases
+
+- Releases happen automatically: when a version bump lands on `main` and CI passes on that commit, `.github/workflows/release.yml` (triggered by `workflow_run` of `CI`) builds, signs, notarizes and publishes `vX.Y.Z` with the Sparkle appcast.
+- Never push `v*` tags by hand. The release creates the tag; a hand-pushed tag either blocks the release (the tag already exists) or races it.
+- One version bump per PR. Bump `VaporBrowserVersion.current` and `buildNumber` (+1) in `Sources/VaporBrowserCore/Lifecycle.swift`, the assertion in `Tests/VaporBrowserCoreTests/LifecycleTests.swift`, and add a `## X.Y.Z` entry to `CHANGELOG.md` (the release notes come from it).
+- An unreleased version is never skipped for good: the release gate is "tag does not exist", so the next push to `main` whose CI passes releases it. A docs-only push does not run CI; re-run CI on `main` or use the workflow's manual dispatch.

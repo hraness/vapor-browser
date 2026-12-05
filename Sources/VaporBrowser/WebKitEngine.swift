@@ -45,9 +45,18 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
     private(set) var isLoading = false
     var onDiagnostic: ((DiagnosticEntry) -> Void)?
     var onURLChange: ((URL?) -> Void)?
+    /// Scheme of a load the agent asked for (`open`, `navigate`). Its first main-frame navigation
+    /// is exempt from `WebNavigationPolicy`, so the agent may still open `file:` or `data:` URLs.
+    private var pendingAgentScheme: String?
 
     func beginNavigation() {
         isLoading = true
+    }
+
+    /// Marks the next main-frame navigation to `url` as requested by the agent, not the page.
+    func beginAgentNavigation(to url: URL) {
+        isLoading = true
+        pendingAgentScheme = url.scheme?.lowercased()
     }
 
     func waitForLoad(urlDescription: String, timeoutSeconds: Double = 20.0) async throws {
@@ -79,6 +88,7 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
 
     private func completeAll(with result: Result<Void, Error>) {
         isLoading = false
+        pendingAgentScheme = nil
         let current = waiters
         waiters.removeAll()
         for (_, cont) in current {
@@ -92,6 +102,36 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
     }
 
     // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        // Subframes and new windows (handled in `createWebViewWith`) are not this tab's main frame.
+        guard navigationAction.targetFrame?.isMainFrame == true else {
+            decisionHandler(.allow)
+            return
+        }
+        let url = navigationAction.request.url
+        let scheme = url?.scheme?.lowercased()
+        if let pending = pendingAgentScheme, navigationAction.navigationType == .other, scheme == pending {
+            pendingAgentScheme = nil
+            decisionHandler(.allow)
+            return
+        }
+        // History entries only exist for navigations that were allowed when they happened.
+        if navigationAction.navigationType == .backForward || navigationAction.navigationType == .reload {
+            decisionHandler(.allow)
+            return
+        }
+        if WebNavigationPolicy.allowsPageInitiatedNavigation(to: url) {
+            decisionHandler(.allow)
+            return
+        }
+        recordBlockedNavigation(url: url, webView: webView, kind: "navigation")
+        decisionHandler(.cancel)
+    }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
@@ -139,8 +179,13 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         // Keep target="_blank" navigations inside the same tab so agent refs remain in one handle.
+        // Only http(s): a page must not be able to point the agent's tab at `file:` or `data:`.
         if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+            if WebNavigationPolicy.allowsPopup(to: url) {
+                webView.load(URLRequest(url: url))
+            } else {
+                recordBlockedNavigation(url: url, webView: webView, kind: "popup")
+            }
         }
         return nil
     }
@@ -174,6 +219,17 @@ final class TabNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
     ) {
         recordDialog(kind: "prompt", message: prompt, frame: frame, webView: webView)
         completionHandler(nil)
+    }
+
+    private func recordBlockedNavigation(url: URL?, webView: WKWebView, kind: String) {
+        let scheme = url?.scheme.map { "\($0):" } ?? "(no scheme)"
+        let entry = DiagnosticEntry(
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            kind: .pageError,
+            message: "Blocked page \(kind) to a \(scheme) URL; pages may only navigate to http(s).",
+            url: webView.url?.absoluteString
+        )
+        onDiagnostic?(entry)
     }
 
     private func recordDialog(kind: String, message: String, frame: WKFrameInfo, webView: WKWebView) {
@@ -235,6 +291,8 @@ final class TabHandle {
     var lastActiveAtMs: UInt64
     var inFlightCount: Int = 0
     var onWindowHidden: (() -> Void)?
+    /// Set when the window is handed to a person; cleared when it is hidden.
+    var handoffPresented = false
     private let diagnosticsHandler: TabDiagnosticsMessageHandler
     let handoffSession: HandoffSession
 
@@ -300,7 +358,20 @@ final class TabHandle {
         delegate.onURLChange = { [weak self] url in
             self?.footerView.updateLocation(url: url)
         }
-        handoffSession.onWindowHidden = { [weak self] in self?.onWindowHidden?() }
+        handoffSession.onWindowHidden = { [weak self] in
+            self?.handoffPresented = false
+            self?.onWindowHidden?()
+        }
+    }
+
+    /// A handoff that has not been finished or cancelled.
+    var hasActiveHandoff: Bool {
+        handoffPresented && handoffSession.isActive
+    }
+
+    /// A person may be using this tab: never reap or evict it.
+    var isHumanHeld: Bool {
+        window.isVisible || window.isMiniaturized || hasActiveHandoff
     }
 
     func waitForHandoff() async -> HandoffResult {
@@ -393,7 +464,7 @@ public final class WebKitEngine: BrowserEngine {
                     nowMs: Self.nowMs()
                 )
                 for tabId in victims {
-                    guard let h = self.tabs[tabId], !h.window.isVisible, h.inFlightCount == 0 else { continue }
+                    guard let h = self.tabs[tabId], !h.isHumanHeld, h.inFlightCount == 0 else { continue }
                     logStderr("Reaping idle tab '\(tabId)' (idleTTLMs=\(self.reaperPolicy.idleTTLMs))")
                     _ = try? self.closeTabSync(tabId: tabId)
                 }
@@ -421,7 +492,7 @@ public final class WebKitEngine: BrowserEngine {
                     critical: isCritical
                 )
                 for tabId in victims {
-                    guard let h = self.tabs[tabId], !h.window.isVisible, h.inFlightCount == 0 else { continue }
+                    guard let h = self.tabs[tabId], !h.isHumanHeld, h.inFlightCount == 0 else { continue }
                     logStderr("Reaping tab '\(tabId)' under \(isCritical ? "critical" : "warning") memory pressure")
                     _ = try? self.closeTabSync(tabId: tabId)
                 }
@@ -461,6 +532,15 @@ public final class WebKitEngine: BrowserEngine {
     }
 
     public func openTab(url rawURL: String, profile: String?, ephemeral: Bool) async throws -> BrowserTabInfo {
+        try await openTab(url: rawURL, profile: profile, ephemeral: ephemeral, keepOpenOnTimeout: false)
+    }
+
+    public func openTab(
+        url rawURL: String,
+        profile: String?,
+        ephemeral: Bool,
+        keepOpenOnTimeout: Bool
+    ) async throws -> BrowserTabInfo {
         // 1. Validate URL, mutual exclusivity, and profile name BEFORE evicting any tab.
         let targetURL = try normalizeURL(rawURL)
         let resolvedProfile: String?
@@ -516,9 +596,18 @@ public final class WebKitEngine: BrowserEngine {
 
         return try await withActiveTab(handle) {
             if targetURL.absoluteString != "about:blank" {
-                handle.delegate.beginNavigation()
+                handle.delegate.beginAgentNavigation(to: targetURL)
                 handle.webView.load(URLRequest(url: targetURL))
-                try await handle.delegate.waitForLoad(urlDescription: targetURL.absoluteString)
+                do {
+                    try await handle.delegate.waitForLoad(urlDescription: targetURL.absoluteString)
+                } catch WebKitEngineError.navigationTimedOut(let description) where keepOpenOnTimeout {
+                    // `login` shows the window either way; the person can watch it finish loading.
+                    logStderr("Load of '\(description)' is still running; keeping tab '\(record.tabId)' open for the handoff.")
+                } catch {
+                    // A tab whose first load failed is closed, so `tabs` never lists a dead tab.
+                    _ = try? closeTabSync(tabId: record.tabId)
+                    throw error
+                }
             }
 
             let finalURL = handle.webView.url?.absoluteString ?? record.url
@@ -541,7 +630,7 @@ public final class WebKitEngine: BrowserEngine {
         let handle = try requireTabHandle(tabId: tabId)
 
         return try await withActiveTab(handle) {
-            handle.delegate.beginNavigation()
+            handle.delegate.beginAgentNavigation(to: targetURL)
             handle.webView.load(URLRequest(url: targetURL))
             try await handle.delegate.waitForLoad(urlDescription: targetURL.absoluteString)
 
@@ -719,18 +808,13 @@ public final class WebKitEngine: BrowserEngine {
                 throw WebKitEngineError.screenshotEncodingFailed
             }
 
-            if let path, !path.isEmpty {
-                let fileURL = URL(fileURLWithPath: path)
-                let parentDir = fileURL.deletingLastPathComponent()
-                try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
-                try pngData.write(to: fileURL, options: .atomic)
-            }
-
+            // The daemon never writes files, whatever `path` says: a caller could otherwise write
+            // anywhere this user can. Clients save the returned image themselves.
             return BrowserScreenshotResult(
                 tabId: tabId,
                 mimeType: "image/png",
                 base64Data: pngData.base64EncodedString(),
-                savedPath: path
+                savedPath: nil
             )
         }
     }
@@ -893,6 +977,15 @@ public final class WebKitEngine: BrowserEngine {
         }
     }
 
+    /// A person chose Quit: hide every handoff window (cancelling open handoffs) and keep serving.
+    public func hideAllWindowsForQuit() {
+        for handle in tabs.values where handle.window.isVisible || handle.window.isMiniaturized || handle.hasActiveHandoff {
+            handle.handoffSession.cancelAndHide()
+            handle.handoffPresented = false
+        }
+        updateActivationPolicyIfNoWindowsVisible()
+    }
+
     public func showWindowAndWait(tabId: String?, message: String?) async throws -> HandoffResult {
         let handle = try resolveTargetTabForShow(tabId: tabId)
         return try await withActiveTab(handle) {
@@ -917,6 +1010,7 @@ public final class WebKitEngine: BrowserEngine {
     private func presentWindow(for handle: TabHandle, message: String?, resetDefaultIfNil: Bool) {
         let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
         let instruction = trimmed?.isEmpty == false ? trimmed : (resetDefaultIfNil ? HandoffDefaults.showMessage : nil)
+        handle.handoffPresented = true
         handle.handoffSession.begin(message: instruction)
         handle.footerView.updateLocation(url: handle.webView.url)
         NSApp.setActivationPolicy(.regular)
@@ -979,7 +1073,9 @@ public final class WebKitEngine: BrowserEngine {
                 tabId: handle.tabId,
                 lastActiveAtMs: handle.lastActiveAtMs,
                 isVisible: handle.window.isVisible,
-                isBusy: handle.inFlightCount > 0
+                isBusy: handle.inFlightCount > 0,
+                hasActiveHandoff: handle.hasActiveHandoff,
+                isMiniaturized: handle.window.isMiniaturized
             )
         }
     }
