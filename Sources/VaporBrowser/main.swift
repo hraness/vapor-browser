@@ -247,7 +247,7 @@ private func runServe(args: [String]) -> Int32 {
 
 @MainActor
 private func runLogin(args: [String]) -> Int32 {
-    let pos = positionalArgs(in: args, valueFlags: ["--url", "--message"])
+    let pos = positionalArgs(in: args, valueFlags: ["--url", "--daemon-url", "--message"])
     guard let rawProfile = pos.first else {
         logStderr("Usage: vapor-browser login <profile> [url] [--message \"...\"]")
         return 2
@@ -261,8 +261,14 @@ private func runLogin(args: [String]) -> Int32 {
         return 2
     }
 
-    let rawURL = pos.count > 1 ? pos[1] : "about:blank"
-    let daemonURL = flagValue("--url", in: args) ?? defaultDaemonURL
+    let resolved = LoginHandoff.resolveTargets(
+        positionalURL: pos.count > 1 ? pos[1] : nil,
+        urlFlag: flagValue("--url", in: args),
+        daemonURLFlag: flagValue("--daemon-url", in: args),
+        defaultDaemonURL: defaultDaemonURL
+    )
+    let rawURL = resolved.pageURL
+    let daemonURL = resolved.daemonURL
     let targetURL: URL
     if rawURL.contains("://") || rawURL.hasPrefix("about:") || rawURL.hasPrefix("file:") {
         guard let parsed = URL(string: rawURL) else {

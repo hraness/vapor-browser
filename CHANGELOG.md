@@ -2,6 +2,11 @@
 
 All notable changes to Vapor Browser will be documented in this file.
 
+## 0.4.1
+
+- **Keep handoff pages open on return** — Choosing **Return to agent** (`⌘↩`) now resolves every pending handoff waiter while keeping the authenticated page window open, transitioning the footer to an inactive **Returned** badge with an explicit **Hide** (`Esc`) action.
+- **Persistent-daemon `login` handoff** — `vapor-browser login` now opens and awaits handoffs inside the persistent `vapor-browser` daemon so authenticated pages remain visible after the CLI command returns.
+
 ## 0.4.0
 
 - **License: FSL-1.1-MIT** — Vapor Browser is now licensed under the Functional Source License with an MIT future license. Each release becomes MIT two years after it ships.

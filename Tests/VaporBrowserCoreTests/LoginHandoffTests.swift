@@ -69,4 +69,40 @@ final class LoginHandoffTests: XCTestCase {
         }
         XCTAssertEqual(result, .failure(.invalidResponse))
     }
+
+    func testResolveTargetsRoutesDaemonEndpointAndPreservesLegacyLoginURLFlag() {
+        let def = "http://127.0.0.1:7846"
+        let both = LoginHandoff.resolveTargets(
+            positionalURL: "https://example.invalid/login",
+            urlFlag: "http://127.0.0.1:49175",
+            defaultDaemonURL: def
+        )
+        XCTAssertEqual(both.pageURL, "https://example.invalid/login")
+        XCTAssertEqual(both.daemonURL, "http://127.0.0.1:49175")
+
+        let daemonOnly = LoginHandoff.resolveTargets(
+            positionalURL: nil,
+            urlFlag: "http://127.0.0.1:49175/mcp/",
+            defaultDaemonURL: def
+        )
+        XCTAssertEqual(daemonOnly.pageURL, "about:blank")
+        XCTAssertEqual(daemonOnly.daemonURL, "http://127.0.0.1:49175/mcp/")
+
+        let legacyPage = LoginHandoff.resolveTargets(
+            positionalURL: nil,
+            urlFlag: "https://dash.cloudflare.com/login",
+            defaultDaemonURL: def
+        )
+        XCTAssertEqual(legacyPage.pageURL, "https://dash.cloudflare.com/login")
+        XCTAssertEqual(legacyPage.daemonURL, def)
+
+        let explicitDaemon = LoginHandoff.resolveTargets(
+            positionalURL: nil,
+            urlFlag: "https://dash.cloudflare.com/login",
+            daemonURLFlag: "http://127.0.0.1:49175",
+            defaultDaemonURL: def
+        )
+        XCTAssertEqual(explicitDaemon.pageURL, "https://dash.cloudflare.com/login")
+        XCTAssertEqual(explicitDaemon.daemonURL, "http://127.0.0.1:49175")
+    }
 }

@@ -4,15 +4,37 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
+import socket
+import struct
 import subprocess
 import sys
 import threading
 
 binary = Path(sys.argv[1]).resolve()
-assert binary.is_file()
+assert binary.is_file(), f"Missing vapor-browser executable: {binary}"
+
+root = Path(__file__).resolve().parent.parent
+lifecycle = (root / "Sources/VaporBrowserCore/Lifecycle.swift").read_text(encoding="utf-8")
+expected_version = re.search(r'current\s*=\s*"([^"]+)"', lifecycle).group(1)
+version_out = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=5, check=True)
+assert expected_version in version_out.stdout, (expected_version, version_out.stdout)
+
 default_requests = []
 target_requests = []
 completion = "done"
+
+
+class TargetServer(http.server.ThreadingHTTPServer):
+    daemon_ready = False
+
+    def verify_request(self, request, client_address):
+        if not self.daemon_ready:
+            # Keep the port owned while returning an immediate TCP RST so macOS
+            # URLSession fails fast instead of waiting on non-listening SYN drops.
+            request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            return False
+        return True
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -29,13 +51,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
-        # Keep an incorrect default-target implementation from starting a helper.
-        if self.server.server_address[1] == 7846:
+        if self.server is not target:
             default_requests.append(self.path)
         self.send_json({"status": "ok"})
 
     def do_POST(self):
-        if self.server.server_address[1] == 7846:
+        if self.server is not target:
             default_requests.append(self.path)
             self.send_json({"ok": False, "error": "Unexpected default-daemon request"})
             return
@@ -58,44 +79,71 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.send_json({"ok": True, "data": data})
 
 
+env_default = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+env_default_thread = threading.Thread(target=env_default.serve_forever, daemon=True)
+env_default_thread.start()
+
+port_7846_default = None
+port_7846_thread = None
 try:
-    default = http.server.ThreadingHTTPServer(("127.0.0.1", 7846), Fixture)
-except OSError as error:
-    raise SystemExit("Run in an isolated runner: port 7846 is occupied; no CLI process was started") from error
-default_thread = threading.Thread(target=default.serve_forever, daemon=True)
-default_thread.start()
-target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture, bind_and_activate=False)
-target.server_bind()
+    port_7846_default = http.server.ThreadingHTTPServer(("127.0.0.1", 7846), Fixture)
+    port_7846_thread = threading.Thread(target=port_7846_default.serve_forever, daemon=True)
+    port_7846_thread.start()
+except OSError:
+    # On a workstation with VaporBrowser running on 7846, VAPOR_BROWSER_URL isolates
+    # defaultDaemonURL to env_default so the live daemon is never contacted.
+    port_7846_default = None
+
+target = TargetServer(("127.0.0.1", 0), Fixture)
 port = target.server_address[1]
-assert port != 7846
+assert port not in (7846, env_default.server_address[1])
+target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+target_thread.start()
+
 environment = dict(os.environ)
-environment.pop("VAPOR_BROWSER_URL", None)
+if port_7846_default is not None:
+    environment.pop("VAPOR_BROWSER_URL", None)
+else:
+    environment["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{env_default.server_address[1]}"
+
 arguments = [str(binary), "login", "fixture-handoff", "https://example.invalid/login",
              "--url", f"http://127.0.0.1:{port}", "--message", "Complete synthetic verification"]
-target_thread = None
 try:
-    # The selected target is bound but not listening: exercise startup recovery
-    # without allowing another process to claim the fixture port.
     missing = subprocess.run(arguments, env=environment, capture_output=True, text=True, timeout=15)
     assert missing.returncode == 1, (missing.stdout, missing.stderr)
     assert "vapor-browser serve" in missing.stderr and "vapor-browser service install" in missing.stderr
     assert not missing.stdout.strip() and not default_requests
 
-    target.server_activate()
-    target_thread = threading.Thread(target=target.serve_forever, daemon=True)
-    target_thread.start()
+    target.daemon_ready = True
     for completion in ("done", "cancelled"):
         result = subprocess.run(arguments, env=environment, capture_output=True, text=True, timeout=15)
         assert result.returncode == 0, (result.stdout, result.stderr)
         response = json.loads(result.stdout)
         assert response["status"] == completion and response["tabId"] == "tab_fixture"
-    assert len(target_requests) == 4 and not default_requests
-    print("PASS: explicit --url routes only to the private host; missing-daemon recovery and done/cancelled results survive retry")
+
+    # Legacy `vapor-browser login <profile> --url https://...` routes to defaultDaemonURL
+    # instead of posting /rpc to the login website.
+    legacy_env = dict(os.environ)
+    legacy_env["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{port}"
+    completion = "done"
+    legacy = subprocess.run(
+        [str(binary), "login", "fixture-handoff", "--url", "https://example.invalid/login",
+         "--message", "Complete synthetic verification"],
+        env=legacy_env, capture_output=True, text=True, timeout=15,
+    )
+    assert legacy.returncode == 0, (legacy.stdout, legacy.stderr)
+    assert json.loads(legacy.stdout)["status"] == "done"
+
+    assert len(target_requests) == 6 and not default_requests
+    print("PASS: explicit --url routes only to the private host; missing-daemon recovery, legacy --url page fallback, and done/cancelled results survive retry")
 finally:
-    if target_thread is not None:
-        target.shutdown()
-        target_thread.join(timeout=2)
+    target.shutdown()
     target.server_close()
-    default.shutdown()
-    default.server_close()
-    default_thread.join(timeout=2)
+    target_thread.join(timeout=2)
+    env_default.shutdown()
+    env_default.server_close()
+    env_default_thread.join(timeout=2)
+    if port_7846_default is not None and port_7846_thread is not None:
+        port_7846_default.shutdown()
+        port_7846_default.server_close()
+        port_7846_thread.join(timeout=2)
