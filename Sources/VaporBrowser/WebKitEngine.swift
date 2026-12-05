@@ -369,6 +369,10 @@ public final class WebKitEngine: BrowserEngine {
     ) {
         self.reaperPolicy = reaperPolicy
         self.profileIndex = profileIndex
+        // WebKit initializes its main RunLoop when the first API object is created.
+        // `WKWebsiteDataStore.allDataStoreIdentifiers` resumes on that RunLoop, so with
+        // zero tabs open, `profilesSummary()` would otherwise segfault the daemon.
+        _ = WKWebViewConfiguration()
     }
 
     // MARK: - Background Lifecycle Monitors
