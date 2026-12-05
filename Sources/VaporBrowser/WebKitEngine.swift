@@ -369,6 +369,10 @@ public final class WebKitEngine: BrowserEngine {
     ) {
         self.reaperPolicy = reaperPolicy
         self.profileIndex = profileIndex
+        // WebKit initializes its main RunLoop when the first API object is created.
+        // `WKWebsiteDataStore.allDataStoreIdentifiers` resumes on that RunLoop, so with
+        // zero tabs open, `profilesSummary()` would otherwise segfault the daemon.
+        _ = WKWebViewConfiguration()
     }
 
     // MARK: - Background Lifecycle Monitors
@@ -920,9 +924,6 @@ public final class WebKitEngine: BrowserEngine {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// Created once so WebKit is initialized before `allDataStoreIdentifiers` is asked for.
-    private static let webKitBootstrapStore = WKWebsiteDataStore.nonPersistent()
-
     /// Returns a summary of known profiles, their deterministic store UUIDs, and open tab counts.
     public func profilesSummary() async -> JSONValue {
         let openTabs = ledger.listTabs(profile: nil)
@@ -930,10 +931,6 @@ public final class WebKitEngine: BrowserEngine {
         for tab in openTabs {
             countsByProfile[tab.profile, default: 0] += 1
         }
-        // `allDataStoreIdentifiers` replies on WebKit's main run loop, which exists only after WebKit
-        // has been initialized. A daemon that has not opened a tab yet would segfault here. A
-        // non-persistent store initializes WebKit without creating a default store on disk.
-        _ = Self.webKitBootstrapStore
         let persistedIdentifiers = await WKWebsiteDataStore.allDataStoreIdentifiers
         let persistedSet = Set(persistedIdentifiers)
 
