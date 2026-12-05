@@ -6,7 +6,13 @@
       "max": 6000,
       "unit": "ms",
       "goal": 3000,
-      "note": "Warm swift test --skip-build wall-clock duration on macOS CI (ratcheted 15000 -> 6000 ms; measured 3,338 ms)."
+      "note": "Required Foundation core XCTest process wall-clock duration on macOS CI, retaining the 6s core limit. Strict SwiftPM compilation/discovery precedes execution; all discovered cases must execute and pass."
+    },
+    "native_ui_test_ms": {
+      "max": 10000,
+      "unit": "ms",
+      "goal": 4000,
+      "note": "Required native AppKit/WebKit XCTest execution, including cold UI startup. All discovered UI cases must execute and pass, separately from the unchanged 6s core limit."
     }
   }
 }

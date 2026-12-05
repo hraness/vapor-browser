@@ -62,7 +62,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-swift-
       - name: Build & test (warnings-as-errors) + enforce budgets
+        env:
+          RA_WALK_DIR: ${{ runner.temp }}/handoff-preview
         run: bash scripts/check-budgets.sh
+      - name: Save synthetic native handoff checkpoints
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: handoff-preview
+          path: ${{ runner.temp }}/handoff-preview/*.png
+          if-no-files-found: error
+          retention-days: 7
 
   formal-tla:
     name: Formal (TLA+ model check & trace validation)

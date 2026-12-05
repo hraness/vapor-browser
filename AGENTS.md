@@ -20,5 +20,10 @@
 ## Handoff journey
 
 - Use full Xcode (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`), since the standalone Command Line Tools omit XCTest.
-- Start with the pinned `bunx --package https://github.com/hraness/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra map complete-browser-handoff`. Replay the same command with `walk complete-browser-handoff` through `host-run --mode=heavy --lane=mac-native` and inspect all three PNG checkpoints.
-- This journey runs the actual AppKit footer and WKWebView offscreen with synthetic HTML, a nonpersistent website store, and no network or frontmost window. It exercises resizing, page submission, and Done/Cancel callbacks. Interactive window or computer-use checks require the `mac-ui` lane.
+- Start with the pinned `bunx --package https://github.com/hraness/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra map complete-browser-handoff`. Replay the same command with `walk complete-browser-handoff` through `host-run --mode=heavy --lane=mac-ui` and inspect all three PNG checkpoints.
+- This journey runs the actual AppKit footer and WKWebView offscreen with synthetic HTML, a nonpersistent website store, and no network or frontmost window. It exercises resizing, page submission, and Done/Cancel callbacks. Native journey replays use the `mac-ui` lane. The required macOS CI job captures the same three checkpoints in its synthetic `handoff-preview` artifact; inspect them before delivery.
+
+## Required test execution budgets
+
+- `scripts/check-budgets.sh` strictly compiles and discovers every XCTest case, then measures native execution separately from SwiftPM package planning. The Foundation core retains its 6,000 ms limit; cold AppKit/WebKit tests have a separate required 10,000 ms limit in the same CI job.
+- The runner uses the active build directory, verifies every discovered case starts and passes exactly once, and rejects missing, duplicate, skipped, foreign or unsupported test identities. Neither group may be omitted. Runner regression tests are required by the same gate. Adopting Swift Testing requires an intentional runner migration; unsupported identifiers fail closed.
