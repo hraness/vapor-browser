@@ -577,7 +577,7 @@ public func mcpToolDefinitions() -> [McpToolDefinition] {
                     ]),
                     "wait": .object([
                         "type": .string("boolean"),
-                        "description": .string("When true, block until the human clicks Done or Cancel (or closes the window) and return structured JSON { status, tabId, url, title }."),
+                        "description": .string("When true, wait for Return to agent (done, page stays open), or Cancel/close (cancelled, window hides), and return structured JSON { status, tabId, url, title }."),
                     ]),
                 ]),
                 "additionalProperties": .bool(false),
@@ -716,8 +716,8 @@ public struct HandoffResult: Codable, Equatable, Sendable {
 
 /// Default human-facing instruction messages displayed in the native handoff footer.
 public enum HandoffDefaults {
-    public static let loginMessage = "Sign in to this site, then click Done when finished."
-    public static let showMessage = "Review this page, then click Done to return control to the agent."
+    public static let loginMessage = "Sign in, then choose Return to agent."
+    public static let showMessage = "Review this page, then choose Return to agent."
 }
 
 /// Errors thrown by default `BrowserEngine` extension methods when a backend does not implement an optional v1.1 capability.
