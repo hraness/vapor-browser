@@ -34,13 +34,13 @@
   <img alt="A Vapor Browser window on a two-step verification page. The footer reads: Enter the code from your authenticator, then choose Return to agent. It names the profile (work) and the site, and has Cancel and Return to agent buttons." src="docs/images/handoff-two-factor.png" width="860" />
 </p>
 
-Free. macOS 14 or later. Works with [Vapor](https://github.com/hraness/vapor) or on its own, with any agent that can run a command or speak MCP.
+Free. Apple silicon Macs, macOS 14 or later. Works with [Vapor](https://github.com/hraness/vapor) or on its own, with any agent that can run a command or speak MCP.
 
 ## What it does
 
 - **One sign-in per site, shared by every agent.** Sign-ins live in named profiles such as `work` or `staging`. Claude Code, Codex and anything else you run all use the same profile, at the same time.
 - **Sign-ins survive a change of subscription.** A profile belongs to you, not to an agent or an account. When [Vapor](https://vapor.town) moves a session to another Claude or Codex account at a limit, the browser is still signed in.
-- **A clear handoff when a site needs you.** For a password, a code, a passkey or a CAPTCHA, the agent shows the window with a one-line message and waits. You do that step and press **Return to agent**.
+- **A clear handoff when a site needs you.** For a password, a code or a CAPTCHA, the agent shows the window with a one-line message and waits. You do that step and press **Return to agent**.
 - **Nothing of yours is in it.** It is a separate browser. Your own cookies, history, saved passwords and extensions are not there for an agent, or a page an agent visits, to reach.
 - **Built for agents to operate.** A page snapshot lists what can be clicked, each with a short reference. A click names the snapshot it was planned against and is refused if the page has changed since.
 
@@ -48,16 +48,16 @@ Free. macOS 14 or later. Works with [Vapor](https://github.com/hraness/vapor) or
 
 The usual ways to give an agent a browser all start from Chrome:
 
-| | Your own Chrome | A Chrome profile per agent | Vapor Browser |
+| | Your own Chrome | A separate Chrome profile | Vapor Browser |
 | --- | --- | --- | --- |
 | What the agent can reach | Everything you are signed in to | Only what you sign in to there | Only what you sign in to there |
-| Sign in again for each agent | No | Yes, every agent and every new profile | No, once per site |
-| Two agents at once | They share your tabs | One browser per profile | Yes, each in its own tabs |
-| Follows a change of AI subscription | Yes | Only if the profile is not tied to the agent | Yes |
-| When a site needs a person | You notice, or you do not | Find the right window | The agent asks, with a message, and waits |
-| Who can drive it | Anything that can reach the debugging port | The same | Programs on this Mac; web pages are refused |
+| Sign in again for each agent | No | Usually: most tools make a profile per tool or per project | No, once per site |
+| Two agents at once | They share your tabs | Only if they all attach to one browser you keep running | Yes, each in its own tabs |
+| Follows a change of AI subscription | Depends on the tool; a vendor's extension serves that vendor | If every agent uses the same profile | Yes |
+| When a site needs a person | Varies by tool | Varies by tool | The agent asks in the window, with a message, and waits |
+| Setup | None | A profile to create, launch and keep signed in | One install |
 
-Sources for the Chrome column: Chrome 136 stopped honouring `--remote-debugging-port` on the default profile because it was being used to steal cookies ([Chrome for Developers](https://developer.chrome.com/blog/remote-debugging-port)); Chrome DevTools MCP's own docs say the agent can reach everything in the browser it is attached to; Playwright MCP's docs say a persistent profile can be used by one browser at a time and that the tool is not a security boundary.
+Sources for the Chrome columns: Chrome 136 stopped honouring `--remote-debugging-port` on the default profile because it was being used to steal cookies ([Chrome for Developers](https://developer.chrome.com/blog/remote-debugging-port)), and newer Chrome can connect a tool to your everyday profile again after you approve a dialog; Chrome DevTools MCP's own docs say the agent can reach everything in the browser it is attached to; Playwright MCP's docs say a persistent profile can be used by one browser at a time and that the tool is not a security boundary.
 
 What Vapor Browser does not do: it is WebKit, the engine in Safari, so sites that only work in Chrome will not work, and there are no extensions or DevTools performance traces. Google restricts sign-in inside embedded web views, so a Google sign-in may be refused. A separate browser limits what a hostile page can reach; it does not stop a page from trying to mislead an agent.
 
@@ -82,7 +82,7 @@ These images are made by the app's own window code with a sample page: `bash scr
 curl -fsSL https://raw.githubusercontent.com/hraness/vapor-browser/main/scripts/install.sh | sh
 ```
 
-This installs the signed and notarized `VaporBrowser.app` in `~/Applications`, checks its SHA-256, and links `vapor-browser` into `~/.local/bin`. It needs macOS 14 or later and no Xcode. Pin a version or change the location with `sh -s -- --version <X.Y.Z> --app-dir /Applications --prefix <dir>`.
+This installs the signed and notarized `VaporBrowser.app` in `~/Applications`, checks its SHA-256, and links `vapor-browser` into `~/.local/bin`. It needs an Apple silicon Mac with macOS 14 or later, and no Xcode. Pin a version or change the location with `sh -s -- --version <X.Y.Z> --app-dir /Applications --prefix <dir>`.
 
 To build from source instead (Swift 6 toolchain):
 
