@@ -688,11 +688,11 @@ public enum VaporSkillDocument {
     Never type credentials or bypass CAPTCHAs—open the native WebKit window for the human.
     Whenever handing off a login, 2FA, CAPTCHA, or visual check to the human, **ALWAYS** pass `--message "<clear, specific 1-sentence instruction telling the human exactly what to do and what account to use>"` (and `--wait` on `show` when waiting for human completion):
     ```bash
-    vapor-browser login work https://dash.cloudflare.com --message "Sign in as benzguo, then click Done"
-    vapor-browser show <tabId> --message "Complete the 2FA challenge for benzguo, then click Done" --wait
+    vapor-browser login work https://dash.cloudflare.com --message "Sign in to your account, then choose Return to agent"
+    vapor-browser show <tabId> --message "Complete two-factor verification, then choose Return to agent" --wait
     vapor-browser show <tabId> --hide   # conceal without closing the tab
     ```
-    `login` and `show --wait` display a high-legibility action footer (`Done` / `Cancel`) below the page and return structured JSON `{ "status": "done" | "cancelled", "tabId": "...", "url": "...", "title": "..." }`. Calling `show` again on an already-visible tab updates the footer message dynamically.
+    `login` and `show --wait` display a high-legibility action footer (`Return to agent` / `Cancel`) below the page and return structured JSON `{ "status": "done" | "cancelled", "tabId": "...", "url": "...", "title": "..." }`. Return to agent completes the wait and leaves the page open with inactive Returned and Hide controls. Cancel or closing an active handoff hides it and returns cancelled. Calling `show` again starts a fresh handoff or updates the current instructions.
 
     ## Daemon & Packaging
     - Installed via `./scripts/install.sh` as `~/Applications/VaporBrowser.app` (`town.vapor.browser`) with `~/.local/bin/vapor-browser` symlinked to its executable (keeps `WKWebsiteDataStore`, Passkeys, and AutoFill stable).

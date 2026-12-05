@@ -41,7 +41,7 @@
 - **Decouple browser profiles from LLM subscriptions:** Cookies, `localStorage`, and authenticated sessions live in named, isolated `WKWebsiteDataStore` containers (`default`, `work`, `staging`, `personal`, `claude:<id>`). Rotate accounts via [Vapor](https://github.com/hraness/vapor) or switch between Claude Code, Codex, and Antigravity without ever losing your browser logins.
 - **Native macOS `WKWebView`—zero Chrome driver hacks:** Runs WebKit directly without attaching CDP/remote debugging to your personal Chrome profile, maintaining flaky browser extensions, or fighting per-site permission popups.
 - **Deterministic `@eN` ref snapshots with stale-epoch guards:** `browser_snapshot` returns a compact, token-efficient interactive element tree (`@e1`, `@e2`, …) tied to a monotonically increasing per-tab epoch. Any navigation or fresh snapshot invalidates prior refs so agents fail closed instead of clicking stale elements.
-- **Instant human-in-the-loop handoff:** Run `vapor-browser login <profile>` (or call `browser_show_window` / `vapor-browser show`) to open a visible WebKit window backed by that profile's persistent data store. Complete SSO, passkeys, 2FA, or CAPTCHAs yourself, close the window, and let agents resume with the authenticated session.
+- **Instant human-in-the-loop handoff:** Run `vapor-browser login <profile>` (or call `browser_show_window` / `vapor-browser show`) to open a visible WebKit window backed by that profile's persistent data store. Complete SSO, passkeys, 2FA, or CAPTCHAs yourself, then choose **Return to agent**. The agent resumes while the same authenticated page stays open.
 - **Local or remote from any machine:** Connect locally on macOS via stdio (`vapor-browser mcp`) or remotely from any machine—another Mac, a Linux devbox, or a cloud VM—via Streamable HTTP (`POST /mcp`) over `rex forward` or Tailscale.
 - **Formally verified session ledger:** Core multi-profile tab isolation and ref-epoch safety invariants are specified in TLA+ (`specs/BrowserSession.tla`), model-checked with TLC, and stress-tested across 100 deterministic simulation seeds (`100 × 150` steps).
 
@@ -96,7 +96,9 @@ cd vapor-browser
 vapor-browser login work --url https://github.com
 ```
 
-Sign in inside the native macOS WebKit window (SSO, passkeys, 2FA, CAPTCHA), then close the window. Cookies and storage persist under the `work` `WKWebsiteDataStore` container (deterministic UUIDv5 namespace shared with [`vapor-plugin-claude-reset`](https://github.com/hraness/vapor-plugin-claude-reset) for `claude:<id>` profiles).
+Sign in inside the native macOS WebKit window (SSO, passkeys, 2FA, CAPTCHA), then choose **Return to agent**. The CLI returns `status: done` and the page stays open with an inactive **Returned** state and a **Hide** action. **Cancel**, Escape during an active handoff, or closing the window returns `status: cancelled` and hides it. Showing the tab again starts a fresh handoff. Cookies and storage persist under the `work` `WKWebsiteDataStore` container (deterministic UUIDv5 namespace shared with [`vapor-plugin-claude-reset`](https://github.com/hraness/vapor-plugin-claude-reset) for `claude:<id>` profiles).
+
+`login` uses the persistent Browser daemon, so its window can outlive the CLI request. Local first use follows the same automatic daemon startup as other CLI commands. If startup fails, run `vapor-browser serve` or `vapor-browser service install` on the Browser Mac, then retry. A configured remote daemon must already be running there.
 
 ### 3. Start the shared browser daemon (auto-starts locally)
 

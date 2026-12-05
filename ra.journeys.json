@@ -2,27 +2,41 @@
   "version": 1,
   "journeys": {
     "complete-browser-handoff": {
-      "title": "Use a verification page without the handoff footer covering it",
-      "start": "Real offscreen AppKit and WKWebView with synthetic HTML and a nonpersistent profile. Requires full Xcode and the mac-native host-run lane; no window is shown and no account is contacted.",
+      "title": "Return control to the agent while keeping the authenticated page open",
+      "start": "Real offscreen AppKit windows and WKWebView with synthetic HTML and a nonpersistent profile. Requires full Xcode and the mac-ui host-run lane. Test windows cannot become key or main; no account is contacted.",
       "steps": [
         {
           "action": "Open a verification page in a normal window.",
-          "expect": "The page fills the area above the compact 68-point footer; instructions and both actions are visible.",
+          "expect": "The page fills the area above the compact 68-point footer; Return to agent and Cancel are visible.",
           "image": "01-verification-page.png"
         },
         {
           "action": "Shrink to the minimum window size and submit the page confirmation.",
-          "expect": "The page remains usable, verification succeeds, and Done and Cancel stay inside the footer.",
+          "expect": "Verification succeeds and both actions stay inside the 68-point footer without covering the webpage.",
           "image": "02-small-window-verified.png"
         },
         {
-          "action": "Choose Done, resize larger, and exercise Cancel.",
-          "expect": "Done and Cancel invoke their callbacks, the footer remains compact, and the page remains visible.",
-          "image": "03-cancel-recovery.png"
+          "action": "Choose Return to agent.",
+          "expect": "The waiter returns done, the same verified page/window stays open, and the footer shows inactive Returned and an explicit Hide action.",
+          "image": "03-returned-page-open.png"
+        },
+        {
+          "action": "Hide, start another handoff, Cancel, then show the tab again.",
+          "expect": "Hide preserves the earlier done result; active Cancel returns cancelled and hides. Reopening preserves the page and starts a fresh active handoff.",
+          "image": "04-cancel-recovery.png"
         }
       ],
-      "run": ["bash", "scripts/replay-handoff.sh"],
-      "sources": ["Sources/VaporBrowserUI/HandoffFooter.swift", "Sources/VaporBrowser/WebKitEngine.swift", "Tests/VaporBrowserUITests/HandoffLayoutTests.swift"]
+      "run": [
+        "bash",
+        "scripts/replay-handoff.sh"
+      ],
+      "sources": [
+        "Sources/VaporBrowserUI/HandoffFooter.swift",
+        "Sources/VaporBrowserUI/HandoffSession.swift",
+        "Sources/VaporBrowser/WebKitEngine.swift",
+        "Tests/VaporBrowserUITests/HandoffLayoutTests.swift",
+        "Tests/VaporBrowserUITests/HandoffSessionTests.swift"
+      ]
     }
   }
 }

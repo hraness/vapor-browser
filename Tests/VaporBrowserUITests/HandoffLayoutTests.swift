@@ -1,6 +1,7 @@
 import AppKit
 import WebKit
 import XCTest
+import VaporBrowserCore
 @testable import VaporBrowserUI
 
 final class HandoffLayoutTests: XCTestCase {
@@ -8,24 +9,25 @@ final class HandoffLayoutTests: XCTestCase {
     func testVerificationPageAndHandoffControlsRemainUsable() throws {
         _ = NSApplication.shared
         NSApplication.shared.finishLaunching()
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 900, height: 650),
+        let window = HandoffTestWindow(
+            contentRect: NSRect(x: -12000, y: -12000, width: 900, height: 650),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
         )
         window.isReleasedWhenClosed = false
-        defer { window.close() }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let page = WKWebView(frame: .zero, configuration: config)
         let footer = installHandoffContentView(
             in: window, webView: page, profile: "fixture",
-            initialMessage: "Complete verification above, then click Done.",
+            initialMessage: "Complete verification above, then choose Return to agent.",
             initialURL: URL(string: "https://example.invalid/verify")
         )
-        var doneCount = 0
-        var cancelCount = 0
-        footer.onDone = { doneCount += 1 }
-        footer.onCancel = { cancelCount += 1 }
+        let session = HandoffSession(window: window, footer: footer) { [weak page] status in
+            HandoffResult(status: status, tabId: "tab_fixture", url: page?.url?.absoluteString ?? "", title: page?.title ?? "")
+        }
+        defer { session.tearDown(); window.close() }
+        session.begin(message: "Complete verification above, then choose Return to agent.")
+        window.orderBack(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         page.loadHTMLString("""
         <!doctype html><html><meta name="viewport" content="width=device-width">
@@ -47,7 +49,7 @@ final class HandoffLayoutTests: XCTestCase {
         try capture(page: page, footer: footer, name: "01-verification-page.png")
 
         window.setContentSize(NSSize(width: 560, height: 388))
-        footer.updateMessage("Complete the confirmation in the webpage above, then choose Done to return to your agent.")
+        footer.updateMessage("Complete verification, then choose Return to agent.")
         window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertEqual(footer.frame.height, 68, accuracy: 0.5)
         XCTAssertEqual(page.frame.height, 320, accuracy: 0.5)
@@ -56,21 +58,40 @@ final class HandoffLayoutTests: XCTestCase {
         XCTAssertEqual(result, "Verification complete")
         try capture(page: page, footer: footer, name: "02-small-window-verified.png")
 
-        let done = try XCTUnwrap(buttons(in: footer).first { $0.title == "Done" })
+        let done = try XCTUnwrap(buttons(in: footer).first { $0.title == "Return to agent" })
         let cancel = try XCTUnwrap(buttons(in: footer).first { $0.title == "Cancel" })
         for button in [done, cancel] {
             let frame = button.convert(button.bounds, to: footer)
             XCTAssertTrue(footer.bounds.contains(frame), "Handoff actions must fit inside the footer")
         }
         done.performClick(nil)
-        XCTAssertEqual(doneCount, 1)
-        window.setContentSize(NSSize(width: 900, height: 650))
-        footer.updateMessage("Review the page, or Cancel to return without completing verification.")
-        window.contentView?.layoutSubtreeIfNeeded()
+        let completed = try XCTUnwrap(session.result)
+        XCTAssertEqual(completed.status, "done")
+        XCTAssertTrue(window.isVisible, "Returning control must leave the same page window open")
+        XCTAssertFalse(footer.isHandoffActive)
+        XCTAssertFalse(done.isEnabled)
+        XCTAssertEqual(done.title, "Returned")
+        XCTAssertEqual(cancel.title, "Hide")
+        XCTAssertEqual(try evaluate("document.querySelector('#result').textContent", page: page) as? String, "Verification complete")
+        try capture(page: page, footer: footer, name: "03-returned-page-open.png")
+
         cancel.performClick(nil)
-        XCTAssertEqual(cancelCount, 1)
-        try capture(page: page, footer: footer, name: "03-cancel-recovery.png")
-        XCTAssertFalse(window.isVisible, "Replay must never take over the owner's screen")
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(session.result, completed)
+        session.begin(message: "Review the page, or Cancel to return without completing verification.")
+        window.orderBack(nil)
+        cancel.performClick(nil)
+        let cancelled = try XCTUnwrap(session.result)
+        XCTAssertEqual(cancelled.status, "cancelled")
+        XCTAssertFalse(window.isVisible)
+        session.begin(message: "The same page is ready for another handoff.")
+        window.orderBack(nil)
+        window.setContentSize(NSSize(width: 900, height: 650))
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(window.isVisible)
+        XCTAssertLessThan(window.frame.maxX, 0, "Synthetic windows stay offscreen")
+        XCTAssertEqual(try evaluate("document.querySelector('#result').textContent", page: page) as? String, "Verification complete")
+        try capture(page: page, footer: footer, name: "04-cancel-recovery.png")
     }
 
     @MainActor
@@ -87,7 +108,7 @@ final class HandoffLayoutTests: XCTestCase {
         let page = WKWebView(frame: .zero, configuration: config)
         let footer = installHandoffContentView(
             in: window, webView: page, profile: "fixture",
-            initialMessage: "Complete verification in the page above, then click Done."
+            initialMessage: "Complete verification, then choose Return to agent."
         )
 
         for size in [NSSize(width: 1280, height: 928), NSSize(width: 640, height: 480), NSSize(width: 900, height: 650)] {

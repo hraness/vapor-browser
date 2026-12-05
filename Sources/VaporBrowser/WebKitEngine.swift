@@ -222,18 +222,6 @@ private final class TabDiagnosticsMessageHandler: NSObject, WKScriptMessageHandl
     }
 }
 
-/// Intercepts the native window close button so closing a tab window hides it
-/// cleanly without destroying the tab's session or cookies.
-@MainActor
-private final class TabWindowDelegate: NSObject, NSWindowDelegate {
-    var onShouldClose: (() -> Void)?
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        onShouldClose?()
-        return false
-    }
-}
-
 /// Live WebKit tab container pairing a `WKWebView` with an offscreen/hidden `NSWindow`.
 @MainActor
 final class TabHandle {
@@ -248,8 +236,7 @@ final class TabHandle {
     var inFlightCount: Int = 0
     var onWindowHidden: (() -> Void)?
     private let diagnosticsHandler: TabDiagnosticsMessageHandler
-    private let windowDelegate: TabWindowDelegate
-    private var handoffWaiters: [CheckedContinuation<HandoffResult, Never>] = []
+    let handoffSession: HandoffSession
 
     init(tabId: String, profile: String, dataStore: WKWebsiteDataStore, lastActiveAtMs: UInt64) {
         self.tabId = tabId
@@ -296,15 +283,15 @@ final class TabHandle {
             initialMessage: HandoffDefaults.showMessage
         )
 
-        let windowDelegate = TabWindowDelegate()
-        window.delegate = windowDelegate
-
         self.window = window
         self.webView = webView
         self.footerView = footerView
         self.delegate = delegate
         self.diagnosticsHandler = diagHandler
-        self.windowDelegate = windowDelegate
+        self.handoffSession = HandoffSession(window: window, footer: footerView) { [weak webView] status in
+            HandoffResult(status: status, tabId: tabId,
+                          url: webView?.url?.absoluteString ?? "", title: webView?.title ?? "")
+        }
 
         diagHandler.owner = self
         delegate.onDiagnostic = { [weak self] entry in
@@ -313,56 +300,22 @@ final class TabHandle {
         delegate.onURLChange = { [weak self] url in
             self?.footerView.updateLocation(url: url)
         }
-        footerView.onDone = { [weak self] in
-            self?.completeHandoff(status: "done", hideWindow: true)
-        }
-        footerView.onCancel = { [weak self] in
-            self?.completeHandoff(status: "cancelled", hideWindow: true)
-        }
-        windowDelegate.onShouldClose = { [weak self] in
-            self?.completeHandoff(status: "cancelled", hideWindow: true)
-        }
+        handoffSession.onWindowHidden = { [weak self] in self?.onWindowHidden?() }
     }
 
     func waitForHandoff() async -> HandoffResult {
-        await withCheckedContinuation { continuation in
-            handoffWaiters.append(continuation)
-        }
-    }
-
-    func completeHandoff(status: String, hideWindow: Bool) {
-        let currentURL = webView.url?.absoluteString ?? ""
-        let currentTitle = webView.title ?? ""
-        let result = HandoffResult(
-            status: status,
-            tabId: tabId,
-            url: currentURL,
-            title: currentTitle
-        )
-        let pending = handoffWaiters
-        handoffWaiters.removeAll()
-        if hideWindow {
-            window.orderOut(nil)
-            onWindowHidden?()
-        }
-        for continuation in pending {
-            continuation.resume(returning: result)
-        }
+        await handoffSession.waitForCompletion()
     }
 
     func tearDown() {
-        completeHandoff(status: "cancelled", hideWindow: false)
+        handoffSession.tearDown()
         webView.configuration.userContentController.removeScriptMessageHandler(
             forName: TabDiagnosticsMessageHandler.handlerName
         )
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
-        window.delegate = nil
         delegate.onDiagnostic = nil
         delegate.onURLChange = nil
-        footerView.onDone = nil
-        footerView.onCancel = nil
-        windowDelegate.onShouldClose = nil
         onWindowHidden = nil
         diagnosticsHandler.owner = nil
     }
@@ -911,7 +864,7 @@ public final class WebKitEngine: BrowserEngine {
                     presentWindow(for: handle, message: message, resetDefaultIfNil: !handle.window.isVisible)
                     return "Shown window for \(handle.tabId) (profile: \(handle.profile))"
                 } else {
-                    handle.completeHandoff(status: "cancelled", hideWindow: true)
+                    handle.handoffSession.cancelAndHide()
                     return "Hidden window for \(handle.tabId) (profile: \(handle.profile))"
                 }
             }
@@ -928,7 +881,7 @@ public final class WebKitEngine: BrowserEngine {
             for handle in tabs.values {
                 handle.lastActiveAtMs = now
                 handle.inFlightCount += 1
-                handle.completeHandoff(status: "cancelled", hideWindow: true)
+                handle.handoffSession.cancelAndHide()
                 handle.inFlightCount = max(0, handle.inFlightCount - 1)
             }
             updateActivationPolicyIfNoWindowsVisible()
@@ -958,11 +911,9 @@ public final class WebKitEngine: BrowserEngine {
     }
 
     private func presentWindow(for handle: TabHandle, message: String?, resetDefaultIfNil: Bool) {
-        if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            handle.footerView.updateMessage(message)
-        } else if resetDefaultIfNil {
-            handle.footerView.updateMessage(HandoffDefaults.showMessage)
-        }
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let instruction = trimmed?.isEmpty == false ? trimmed : (resetDefaultIfNil ? HandoffDefaults.showMessage : nil)
+        handle.handoffSession.begin(message: instruction)
         handle.footerView.updateLocation(url: handle.webView.url)
         NSApp.setActivationPolicy(.regular)
         handle.window.makeKeyAndOrderFront(nil)

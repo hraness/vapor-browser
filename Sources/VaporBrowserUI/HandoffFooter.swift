@@ -30,6 +30,16 @@ final class HandoffActionButton: NSButton {
         }
     }
 
+    override var isEnabled: Bool {
+        didSet { updateLayerColors(animated: false) }
+    }
+
+    func setLabel(_ label: String) {
+        let attributes = attributedTitle.length > 0 ? attributedTitle.attributes(at: 0, effectiveRange: nil) : [:]
+        attributedTitle = NSAttributedString(string: label, attributes: attributes)
+        invalidateIntrinsicContentSize()
+    }
+
     init(
         title: String,
         font: NSFont,
@@ -116,7 +126,8 @@ final class HandoffActionButton: NSButton {
     }
 
     private func updateLayerColors(animated: Bool) {
-        let targetBg = isHighlighted ? highlightedColor : (isHovered ? hoverColor : normalColor)
+        let targetBg = !isEnabled ? normalColor.withAlphaComponent(0.35)
+            : (isHighlighted ? highlightedColor : (isHovered ? hoverColor : normalColor))
         let targetBorder = isHovered ? hoverBorderColor : normalBorderColor
         CATransaction.begin()
         CATransaction.setDisableActions(!animated)
@@ -139,9 +150,13 @@ public final class HandoffFooterView: NSView {
     private let subtitleLabel: NSTextField
     private let cancelButton: HandoffActionButton
     private let doneButton: HandoffActionButton
+    private let statusDot = NSView()
+
+    public private(set) var isHandoffActive = true
 
     public var onDone: (() -> Void)?
     public var onCancel: (() -> Void)?
+    public var onHide: (() -> Void)?
 
     public init(profile: String, initialMessage: String, initialURL: URL? = nil) {
         self.profile = profile
@@ -185,10 +200,11 @@ public final class HandoffFooterView: NSView {
             minHeight: 34
         )
         cancelButton.keyEquivalent = "\u{1b}" // Esc
-        cancelButton.toolTip = "Cancel handoff (Esc)"
+        cancelButton.keyEquivalentModifierMask = []
+        cancelButton.toolTip = "Cancel handoff and hide this window (Esc)"
 
         self.doneButton = HandoffActionButton(
-            title: "Done",
+            title: "Return to agent",
             font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold),
             textColor: NSColor.white,
             backgroundColor: terracotta,
@@ -200,7 +216,7 @@ public final class HandoffFooterView: NSView {
         )
         doneButton.keyEquivalent = "\r"
         doneButton.keyEquivalentModifierMask = [.command] // Cmd+Return
-        doneButton.toolTip = "Complete handoff and return control (⌘↩)"
+        doneButton.toolTip = "Return control to the agent and keep this page open (⌘↩)"
 
         super.init(frame: NSRect(x: 0, y: 0, width: 1280, height: Self.height))
 
@@ -226,7 +242,6 @@ public final class HandoffFooterView: NSView {
         hairline.translatesAutoresizingMaskIntoConstraints = false
 
         // 8pt warm terracotta status dot
-        let statusDot = NSView()
         statusDot.wantsLayer = true
         statusDot.layer?.backgroundColor = terracotta.cgColor
         statusDot.layer?.cornerRadius = 4
@@ -293,12 +308,35 @@ public final class HandoffFooterView: NSView {
         subtitleLabel.stringValue = Self.formatSubtitle(profile: profile, url: url)
     }
 
+    public func beginHandoff(message: String) {
+        isHandoffActive = true
+        updateMessage(message)
+        doneButton.setLabel("Return to agent")
+        doneButton.isEnabled = true
+        cancelButton.setLabel("Cancel")
+        cancelButton.toolTip = "Cancel handoff and hide this window (Esc)"
+        statusDot.layer?.backgroundColor = NSColor(srgbRed: 0xE8 / 255.0, green: 0x5D / 255.0, blue: 0x2A / 255.0, alpha: 1).cgColor
+    }
+
+    public func finishHandoff(status: String) {
+        isHandoffActive = false
+        let returned = status == "done"
+        updateMessage(returned ? "Control returned. Page stays open." : "Handoff cancelled. Agent has control.")
+        doneButton.setLabel(returned ? "Returned" : "Cancelled")
+        doneButton.isEnabled = false
+        cancelButton.setLabel("Hide")
+        cancelButton.toolTip = "Hide this window (Esc)"
+        statusDot.layer?.backgroundColor = NSColor(srgbRed: 0x8E / 255.0, green: 0x91 / 255.0, blue: 0x98 / 255.0, alpha: 1).cgColor
+    }
+
     @objc private func handleDoneClick() {
+        guard isHandoffActive else { return }
         onDone?()
     }
 
     @objc private func handleCancelClick() {
-        onCancel?()
+        if isHandoffActive { onCancel?() }
+        else { onHide?() }
     }
 
     static func formatSubtitle(profile: String, url: URL?) -> String {

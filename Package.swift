@@ -30,10 +30,10 @@ packageProducts.append(
     )
 )
 packageTargets.append(
-    .target(name: "VaporBrowserUI")
+    .target(name: "VaporBrowserUI", dependencies: ["VaporBrowserCore"])
 )
 packageTargets.append(
-    .testTarget(name: "VaporBrowserUITests", dependencies: ["VaporBrowserUI"])
+    .testTarget(name: "VaporBrowserUITests", dependencies: ["VaporBrowserUI", "VaporBrowserCore"])
 )
 packageTargets.append(
     .executableTarget(
