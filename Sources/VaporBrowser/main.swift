@@ -23,6 +23,12 @@ private func printHelp() {
     DAEMON & MCP COMMANDS:
       serve [--listen host:port] [--max-tabs <N>] [--idle-ttl <dur>]
                                             Start the background WKWebView daemon (default: 127.0.0.1:7846, 16 tabs, 30m idle TTL)
+            [--auth-token-file <path>]      Require "Authorization: Bearer <token>", read from a file
+                                            (env: VAPOR_BROWSER_SERVE_TOKEN). Required when --listen
+                                            is not a loopback address.
+            [--allow-unauthenticated]       Listen on a non-loopback address with no token
+            [--allow-host <name,...>]       Extra Host names to answer to, e.g. a MagicDNS name
+            [--allow-origin <origin,...>]   Web origins allowed to call the daemon (default: none)
       service <install|uninstall|status>    Manage the macOS LaunchAgent (town.vapor.browser)
       mcp [--url <url>] [--standalone]      Run stdio MCP server (proxies to daemon or runs in-process)
       login <profile> [url] [--daemon-url <url>] [--message "..."]
@@ -62,6 +68,7 @@ private func printHelp() {
 
     GLOBAL OPTIONS:
       --url <http://host:port>              Daemon URL (env: VAPOR_BROWSER_URL, default: http://127.0.0.1:7846)
+      VAPOR_BROWSER_TOKEN                   Bearer token sent to a daemon that requires one
       -h, --help                            Show this help message
       -v, --version                         Show version
     """
@@ -158,10 +165,50 @@ private func installShutdownSignals(_ handler: @escaping @Sendable () -> Void) {
 
 // MARK: - Commands: serve, login, mcp, mcp-config
 
+struct ServeTokenProblem: Error {
+    let message: String
+}
+
+/// The token a daemon requires, from `--auth-token-file <path>` or `VAPOR_BROWSER_SERVE_TOKEN`.
+/// It is never taken from the command line, where `ps` would show it, and a flag or variable that
+/// is present but empty is an error rather than a daemon with no token.
+func resolveServeToken(args: [String], environment: [String: String]) -> Result<String?, ServeTokenProblem> {
+    if args.contains(where: { $0 == "--auth-token" || $0.hasPrefix("--auth-token=") }) {
+        return .failure(ServeTokenProblem(message: "--auth-token is not accepted: other users can read command lines. Put the token in a file and pass --auth-token-file <path>."))
+    }
+    if args.contains("--auth-token-file") || args.contains(where: { $0.hasPrefix("--auth-token-file=") }) {
+        guard let path = flagValue("--auth-token-file", in: args), !path.isEmpty else {
+            return .failure(ServeTokenProblem(message: "--auth-token-file needs a path."))
+        }
+        let expanded = (path as NSString).expandingTildeInPath
+        guard let contents = try? String(contentsOfFile: expanded, encoding: .utf8) else {
+            return .failure(ServeTokenProblem(message: "Cannot read the token file '\(path)'."))
+        }
+        var info = stat()
+        if stat(expanded, &info) == 0, info.st_mode & (S_IRWXG | S_IRWXO) != 0 {
+            return .failure(ServeTokenProblem(message: "The token file '\(path)' can be read by other users. Run: chmod 600 \(path)"))
+        }
+        let token = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token.count >= 16 else {
+            return .failure(ServeTokenProblem(message: "The token in '\(path)' is empty or shorter than 16 characters."))
+        }
+        return .success(token)
+    }
+    if let raw = environment["VAPOR_BROWSER_SERVE_TOKEN"] {
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token.count >= 16 else {
+            return .failure(ServeTokenProblem(message: "VAPOR_BROWSER_SERVE_TOKEN is set but empty or shorter than 16 characters."))
+        }
+        return .success(token)
+    }
+    return .success(nil)
+}
+
 @MainActor
 private func runServe(args: [String]) -> Int32 {
+    let environment = ProcessInfo.processInfo.environment
     let rawListen = flagValue("--listen", in: args)
-        ?? ProcessInfo.processInfo.environment["VAPOR_BROWSER_URL"]
+        ?? environment["VAPOR_BROWSER_URL"]
         ?? "\(VaporHttpServer.defaultHost):\(VaporHttpServer.defaultPort)"
 
     guard let parsed = parseListenAddress(rawListen) else {
@@ -183,6 +230,38 @@ private func runServe(args: [String]) -> Int32 {
     let rawIdleTTL = flagValue("--idle-ttl", in: args) ?? "30m"
     guard let idleTTLMs = TabReaperPolicy.parseDurationMs(rawIdleTTL) else {
         logStderr("Invalid --idle-ttl value '\(rawIdleTTL)'. Expected duration like '30m', '2h', '60s', or '0' to disable.")
+        return 2
+    }
+
+    // Who may call the daemon. Every mistake here fails closed: the daemon does not start.
+    let allowedOrigins = RequestAdmission.parseList(
+        flagValue("--allow-origin", in: args) ?? environment["VAPOR_BROWSER_ALLOWED_ORIGINS"]
+    )
+    let badOrigins = RequestAdmission.invalidOrigins(in: allowedOrigins)
+    guard badOrigins.isEmpty else {
+        logStderr("Invalid --allow-origin value(s): \(badOrigins.joined(separator: ", ")). Expected http(s)://host[:port]; 'null' and '*' are never accepted.")
+        return 2
+    }
+    let serveToken: String?
+    switch resolveServeToken(args: args, environment: environment) {
+    case .success(let token):
+        serveToken = token
+    case .failure(let problem):
+        logStderr(problem.message)
+        return 2
+    }
+    let admission = RequestAdmission(
+        listenHost: parsed.host,
+        allowedHosts: RequestAdmission.parseList(
+            flagValue("--allow-host", in: args) ?? environment["VAPOR_BROWSER_ALLOWED_HOSTS"]
+        ),
+        allowedOrigins: allowedOrigins,
+        authToken: serveToken
+    )
+    if !admission.isLoopbackOnly, admission.authToken == nil, !hasFlag(["--allow-unauthenticated"], in: args) {
+        logStderr(
+            "Refusing to listen on \(parsed.host) without a token: anything that can reach that address could drive every signed-in profile. Pass --auth-token-file <path>, or --allow-unauthenticated if the network itself is the boundary."
+        )
         return 2
     }
 
@@ -218,7 +297,8 @@ private func runServe(args: [String]) -> Int32 {
         dispatcher: dispatcher,
         profilesProvider: {
             await engine.profilesSummary()
-        }
+        },
+        admission: admission
     )
 
     do {
@@ -458,6 +538,13 @@ func ensureLocalDaemonRunning(daemonURL: String) {
 
 // MARK: - Daemon HTTP Client for Direct CLI Commands
 
+/// Bearer token a client presents to a daemon that requires one (env: `VAPOR_BROWSER_TOKEN`).
+func daemonAuthToken() -> String? {
+    let token = ProcessInfo.processInfo.environment["VAPOR_BROWSER_TOKEN"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return (token?.isEmpty ?? true) ? nil : token
+}
+
 private func sendHTTPRequest(
     urlString: String,
     method: String,
@@ -472,6 +559,10 @@ private func sendHTTPRequest(
     request.httpMethod = method
     request.timeoutInterval = timeoutSeconds
     request.setValue("application/json", forHTTPHeaderField: "Accept")
+    // `/health` never needs the token, so it is not sent there.
+    if url.path != "/health", let token = daemonAuthToken() {
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
     if let body {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
@@ -623,7 +714,7 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
         case .failure(let error):
             logStderr("Daemon unreachable at \(base): \(error.localizedDescription)")
             return 1
-        case .success((_, let data)):
+        case .success((let status, let data)):
             if let result = try? JSONDecoder().decode(DaemonResult.self, from: data),
                result.ok, let payload = result.data
             {
@@ -631,7 +722,7 @@ private func runDaemonCommandCLI(command: String, args: [String]) -> Int32 {
                 return 0
             }
             print(String(decoding: data, as: UTF8.self))
-            return 0
+            return (200..<300).contains(status) ? 0 : 1
         }
 
     case "tabs":
@@ -1063,6 +1154,42 @@ private func runService(args: [String]) -> Int32 {
             return 2
         }
 
+        // Carry the admission flags into the LaunchAgent, with the same fail-closed checks as `serve`.
+        var admissionArgs: [String] = []
+        switch resolveServeToken(args: actionArgs, environment: [:]) {
+        case .failure(let problem):
+            logStderr(problem.message)
+            return 2
+        case .success(let token):
+            if token != nil, let tokenPath = flagValue("--auth-token-file", in: actionArgs) {
+                let absolute = URL(fileURLWithPath: (tokenPath as NSString).expandingTildeInPath).standardizedFileURL.path
+                admissionArgs += ["--auth-token-file", absolute]
+            }
+        }
+        let serviceOrigins = RequestAdmission.parseList(flagValue("--allow-origin", in: actionArgs))
+        let badServiceOrigins = RequestAdmission.invalidOrigins(in: serviceOrigins)
+        guard badServiceOrigins.isEmpty else {
+            logStderr("Invalid --allow-origin value(s): \(badServiceOrigins.joined(separator: ", ")).")
+            return 2
+        }
+        if let origins = flagValue("--allow-origin", in: actionArgs), !serviceOrigins.isEmpty {
+            admissionArgs += ["--allow-origin", origins]
+        }
+        if let hosts = flagValue("--allow-host", in: actionArgs), !RequestAdmission.parseList(hosts).isEmpty {
+            admissionArgs += ["--allow-host", hosts]
+        }
+        if hasFlag(["--allow-unauthenticated"], in: actionArgs) {
+            admissionArgs.append("--allow-unauthenticated")
+        }
+        let serviceAdmission = RequestAdmission(listenHost: parsedListen.host)
+        if !serviceAdmission.isLoopbackOnly,
+           !admissionArgs.contains("--auth-token-file"),
+           !admissionArgs.contains("--allow-unauthenticated")
+        {
+            logStderr("Refusing to install a service on \(parsedListen.host) without a token. Pass --auth-token-file <path>, or --allow-unauthenticated if the network itself is the boundary.")
+            return 2
+        }
+
         let candidateBinary = resolveServiceBinaryPath(explicit: explicitBinary)
         let validatedBinary: String
         switch LaunchAgentConfig.validateBinaryPath(candidateBinary, allowBuildDir: explicitBinary != nil) {
@@ -1091,7 +1218,8 @@ private func runService(args: [String]) -> Int32 {
             listen: normalizedListen,
             maxTabs: maxTabs,
             idleTTL: idleTTL,
-            logPath: logURL.path
+            logPath: logURL.path,
+            extraArguments: admissionArgs
         )
 
         do {

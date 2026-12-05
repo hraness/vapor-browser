@@ -16,6 +16,10 @@ struct HTTPResponse: Sendable {
     let reasonPhrase: String
     let contentType: String
     let body: Data
+    /// Set only for an origin the operator allowed with `--allow-origin`.
+    var corsOrigin: String?
+    /// Challenge sent with a 401.
+    var wwwAuthenticate: String?
 
     static func json(_ data: Data, status: Int = 200, reason: String = "OK") -> HTTPResponse {
         HTTPResponse(statusCode: status, reasonPhrase: reason, contentType: "application/json; charset=utf-8", body: data)
@@ -40,9 +44,15 @@ struct HTTPResponse: Sendable {
         head += "Content-Type: \(contentType)\r\n"
         head += "Content-Length: \(body.count)\r\n"
         head += "Cache-Control: no-store\r\n"
-        head += "Access-Control-Allow-Origin: *\r\n"
-        head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        head += "Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id\r\n"
+        if let corsOrigin {
+            head += "Access-Control-Allow-Origin: \(corsOrigin)\r\n"
+            head += "Vary: Origin\r\n"
+            head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            head += "Access-Control-Allow-Headers: Content-Type, Accept, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID\r\n"
+        }
+        if let wwwAuthenticate {
+            head += "WWW-Authenticate: \(wwwAuthenticate)\r\n"
+        }
         head += "Connection: close\r\n"
         head += "\r\n"
         var data = Data(head.utf8)
@@ -65,6 +75,7 @@ final class VaporHttpServer: @unchecked Sendable {
     let port: UInt16
     private let dispatcher: McpDispatcher
     private let profilesProvider: (@Sendable () async -> JSONValue)?
+    private let admission: RequestAdmission
     private let queue = DispatchQueue(label: "vapor-browser.http-server", qos: .userInitiated)
     private var listener: NWListener?
 
@@ -72,12 +83,14 @@ final class VaporHttpServer: @unchecked Sendable {
         host: String = VaporHttpServer.defaultHost,
         port: UInt16 = VaporHttpServer.defaultPort,
         dispatcher: McpDispatcher,
-        profilesProvider: (@Sendable () async -> JSONValue)? = nil
+        profilesProvider: (@Sendable () async -> JSONValue)? = nil,
+        admission: RequestAdmission? = nil
     ) {
         self.host = host
         self.port = port
         self.dispatcher = dispatcher
         self.profilesProvider = profilesProvider
+        self.admission = admission ?? RequestAdmission(listenHost: host)
     }
 
     func start() throws {
@@ -104,6 +117,9 @@ final class VaporHttpServer: @unchecked Sendable {
                 logStderr("  GET  /health   — liveness check")
                 logStderr("  POST /mcp      — Streamable HTTP MCP (JSON-RPC 2.0)")
                 logStderr("  POST /rpc      — CLI & stdio bridge RPC")
+                if !self.admission.isLoopbackOnly, self.admission.authToken == nil {
+                    logStderr("WARNING: listening on \(self.host) with no token (--allow-unauthenticated). Anything that can reach this port can drive every signed-in profile.")
+                }
             case .failed(let error):
                 logStderr("HTTP listener failed on http://\(self.host):\(self.port): \(error.localizedDescription)")
                 Foundation.exit(1)
@@ -125,49 +141,176 @@ final class VaporHttpServer: @unchecked Sendable {
 
     // MARK: - Connection Handling
 
-    private func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: queue)
-        receiveHTTPRequest(on: connection, buffer: Data())
+    /// Per-connection receive state. Only touched on `queue`.
+    private final class ConnectionState: @unchecked Sendable {
+        var buffer = Data()
+        var head: HTTPRequestHead?
+        /// Set once a response has been chosen, so the read deadline and late data are ignored.
+        var finished = false
+        /// The read deadline. Cancelled as soon as the request is answered or handed to a route.
+        var deadline: DispatchWorkItem?
+
+        func settle() {
+            finished = true
+            buffer = Data()
+            deadline?.cancel()
+            deadline = nil
+        }
     }
 
-    private func receiveHTTPRequest(on connection: NWConnection, buffer: Data) {
+    /// How long a client has to deliver a complete request. Responses may take far longer (a
+    /// handoff waits for a person); this bounds only the time we hold a half-sent request.
+    private static let requestReadTimeout: TimeInterval = 30
+
+    /// How long a refused upload is read and thrown away before the connection is closed. Closing
+    /// while the client is still sending resets the connection, and the client never sees the 401
+    /// or 403 that explains why.
+    private static let refusalDrainTimeout: TimeInterval = 1
+
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        let state = ConnectionState()
+        // Weak captures: an answered request must not be kept alive until its deadline passes.
+        let deadline = DispatchWorkItem { [weak self, weak state, weak connection] in
+            guard let self, let state, let connection, !state.finished else { return }
+            self.finish(
+                state,
+                with: .error(status: 408, reason: "Request Timeout", message: "Request was not completed in time"),
+                on: connection
+            )
+        }
+        state.deadline = deadline
+        queue.asyncAfter(deadline: .now() + Self.requestReadTimeout, execute: deadline)
+        receiveHTTPRequest(on: connection, state: state)
+    }
+
+    private func receiveHTTPRequest(on connection: NWConnection, state: ConnectionState) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
-            guard let self else {
+            guard let self, !state.finished else {
                 connection.cancel()
                 return
             }
             if let error {
                 logStderr("HTTP receive error: \(error.localizedDescription)")
+                state.settle()
                 connection.cancel()
                 return
             }
-
-            var accumulated = buffer
             if let data, !data.isEmpty {
-                accumulated.append(data)
+                state.buffer.append(data)
             }
 
-            switch Self.tryParseRequest(from: accumulated) {
-            case .complete(let request):
+            // 1. Decide from the head alone. A refused request is answered before its body is read.
+            if state.head == nil {
+                switch HTTPRequestHead.parse(state.buffer) {
+                case .incomplete:
+                    self.continueOrFail(connection: connection, state: state, isComplete: isComplete)
+                    return
+                case .invalid(let status, let reason, let message):
+                    self.finish(state, with: .error(status: status, reason: reason, message: message), on: connection)
+                    return
+                case .head(let head):
+                    if let refusal = self.refusal(for: head) {
+                        let unreadBody = !isComplete && Self.expectsMoreBody(after: state.buffer, head: head)
+                        state.settle()
+                        if unreadBody {
+                            self.sendThenDrain(refusal, on: connection)
+                        } else {
+                            self.sendResponse(refusal, on: connection)
+                        }
+                        return
+                    }
+                    state.head = head
+                    if head.headers["expect"]?.lowercased() == "100-continue" {
+                        connection.send(
+                            content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8),
+                            completion: .contentProcessed { _ in }
+                        )
+                    }
+                }
+            }
+            guard let head = state.head else { return }
+
+            // 2. Collect the body of an admitted request.
+            switch Self.parseBody(from: state.buffer, head: head) {
+            case .incomplete:
+                self.continueOrFail(connection: connection, state: state, isComplete: isComplete)
+            case .invalid(let reason):
+                self.finish(state, with: .error(status: 400, reason: "Bad Request", message: reason), on: connection)
+            case .complete(let body):
+                state.settle()
+                let request = HTTPRequest(method: head.method, path: head.path, headers: head.headers, body: body)
                 Task {
-                    let response = await self.route(request)
+                    var response = await self.route(request)
+                    response.corsOrigin = self.admission.corsOrigin(for: request.headers)
                     self.sendResponse(response, on: connection)
                 }
-            case .incomplete:
-                if isComplete {
-                    if !accumulated.isEmpty {
-                        let response = HTTPResponse.error(status: 400, reason: "Bad Request", message: "Incomplete HTTP request")
-                        self.sendResponse(response, on: connection)
-                    } else {
-                        connection.cancel()
-                    }
-                } else {
-                    self.receiveHTTPRequest(on: connection, buffer: accumulated)
-                }
-            case .invalid(let reason):
-                let response = HTTPResponse.error(status: 400, reason: "Bad Request", message: reason)
-                self.sendResponse(response, on: connection)
             }
+        }
+    }
+
+    private func continueOrFail(connection: NWConnection, state: ConnectionState, isComplete: Bool) {
+        if !isComplete {
+            receiveHTTPRequest(on: connection, state: state)
+        } else if state.buffer.isEmpty {
+            state.settle()
+            connection.cancel()
+        } else {
+            finish(state, with: .error(status: 400, reason: "Bad Request", message: "Incomplete HTTP request"), on: connection)
+        }
+    }
+
+    private func finish(_ state: ConnectionState, with response: HTTPResponse, on connection: NWConnection) {
+        state.settle()
+        sendResponse(response, on: connection)
+    }
+
+    /// Whether the client has announced body bytes that have not arrived yet.
+    private static func expectsMoreBody(after buffer: Data, head: HTTPRequestHead) -> Bool {
+        if head.headers["transfer-encoding"] != nil {
+            return true
+        }
+        guard let declared = head.headers["content-length"].flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) else {
+            return false
+        }
+        return declared > buffer.count - head.bodyOffset
+    }
+
+    /// Bounds how long a refused upload is drained. Only touched on `queue`.
+    private final class DrainState: @unchecked Sendable {
+        var timer: DispatchWorkItem?
+        var closed = false
+
+        func close(_ connection: NWConnection) {
+            guard !closed else { return }
+            closed = true
+            timer?.cancel()
+            timer = nil
+            connection.cancel()
+        }
+    }
+
+    /// Sends a refusal, then reads and discards what the client is still uploading for a moment
+    /// before closing. Nothing is buffered.
+    private func sendThenDrain(_ response: HTTPResponse, on connection: NWConnection) {
+        let drain = DrainState()
+        let timer = DispatchWorkItem { [weak connection] in
+            guard let connection else { return }
+            drain.close(connection)
+        }
+        drain.timer = timer
+        queue.asyncAfter(deadline: .now() + Self.refusalDrainTimeout, execute: timer)
+        connection.send(content: response.serialize(), completion: .contentProcessed { _ in })
+        discard(on: connection, drain: drain)
+    }
+
+    private func discard(on connection: NWConnection, drain: DrainState) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] _, _, isComplete, error in
+            guard let self, error == nil, !isComplete, !drain.closed else {
+                drain.close(connection)
+                return
+            }
+            self.discard(on: connection, drain: drain)
         }
     }
 
@@ -176,6 +319,23 @@ final class VaporHttpServer: @unchecked Sendable {
         connection.send(content: payload, completion: .contentProcessed { _ in
             connection.cancel()
         })
+    }
+
+    // MARK: - Admission
+
+    /// Applies `RequestAdmission` to the request head. No route runs, and no body is read, for a
+    /// web page, a rebound hostname or a caller without the token.
+    private func refusal(for head: HTTPRequestHead) -> HTTPResponse? {
+        switch admission.evaluate(method: head.method, path: head.path, headers: head.headers) {
+        case .allow:
+            return nil
+        case .deny(let status, let reason, let message):
+            var response = HTTPResponse.error(status: status, reason: reason, message: message)
+            if status == 401 {
+                response.wwwAuthenticate = "Bearer"
+            }
+            return response
+        }
     }
 
     // MARK: - Routing
@@ -233,54 +393,23 @@ final class VaporHttpServer: @unchecked Sendable {
         }
     }
 
-    // MARK: - HTTP/1.1 Parser
+    // MARK: - HTTP/1.1 Body
 
-    private enum ParseResult {
+    private enum BodyResult {
         case incomplete
-        case complete(HTTPRequest)
+        case complete(Data)
         case invalid(String)
     }
 
-    private static let headerDelimiter = Data("\r\n\r\n".utf8)
     private static let maxRequestBytes = 32 * 1024 * 1024
 
-    private static func tryParseRequest(from data: Data) -> ParseResult {
+    private static func parseBody(from data: Data, head: HTTPRequestHead) -> BodyResult {
         if data.count > maxRequestBytes {
             return .invalid("Request exceeds maximum size")
         }
-        guard let headerRange = data.range(of: headerDelimiter) else {
-            return .incomplete
-        }
+        let rawBody = data.subdata(in: data.index(data.startIndex, offsetBy: head.bodyOffset)..<data.endIndex)
 
-        let headerData = data.subdata(in: 0..<headerRange.lowerBound)
-        guard let headerText = String(data: headerData, encoding: .utf8) else {
-            return .invalid("Invalid UTF-8 in HTTP headers")
-        }
-
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first, !requestLine.isEmpty else {
-            return .invalid("Empty HTTP request line")
-        }
-
-        let parts = requestLine.split(separator: " ", maxSplits: 2)
-        guard parts.count >= 2 else {
-            return .invalid("Malformed HTTP request line")
-        }
-        let method = String(parts[0]).uppercased()
-        let path = String(parts[1])
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            headers[key] = val
-        }
-
-        let bodyStart = headerRange.upperBound
-        let rawBody = data.subdata(in: bodyStart..<data.count)
-
-        if let transferEncoding = headers["transfer-encoding"],
+        if let transferEncoding = head.headers["transfer-encoding"],
            transferEncoding.lowercased().contains("chunked")
         {
             switch decodeChunkedBody(rawBody) {
@@ -289,22 +418,24 @@ final class VaporHttpServer: @unchecked Sendable {
             case .invalid(let msg):
                 return .invalid(msg)
             case .complete(let decoded):
-                return .complete(HTTPRequest(method: method, path: path, headers: headers, body: decoded))
+                return .complete(decoded)
             }
         }
 
-        if let lengthStr = headers["content-length"] {
+        if let lengthStr = head.headers["content-length"] {
             guard let expectedLength = Int(lengthStr), expectedLength >= 0 else {
                 return .invalid("Invalid Content-Length header")
+            }
+            guard expectedLength <= maxRequestBytes else {
+                return .invalid("Request exceeds maximum size")
             }
             if rawBody.count < expectedLength {
                 return .incomplete
             }
-            let body = rawBody.prefix(expectedLength)
-            return .complete(HTTPRequest(method: method, path: path, headers: headers, body: Data(body)))
+            return .complete(Data(rawBody.prefix(expectedLength)))
         }
 
-        return .complete(HTTPRequest(method: method, path: path, headers: headers, body: rawBody))
+        return .complete(rawBody)
     }
 
     private enum ChunkedParseResult {

@@ -124,6 +124,15 @@ By default the daemon listens on `127.0.0.1:7846` and serves:
 
 Override the bind address with `vapor-browser serve --listen <host:port>` (or `VAPOR_BROWSER_URL`).
 
+#### Who can call the daemon
+
+A request to the daemon can operate a signed-in profile, so the daemon is strict about who sends one:
+
+- **Web pages cannot.** Any request with an `Origin` header is refused before its body is read, preflights are refused, and no CORS headers are sent. A page open in Safari or Chrome on the same Mac cannot operate your profiles. `--allow-origin http://localhost:6274` admits one specific origin if you need a browser-based MCP client.
+- **Rebound hostnames cannot.** The `Host` header must be a loopback name, the `--listen` host, or a name passed with `--allow-host`.
+- **Other machines need a token.** The daemon will not listen on a non-loopback address without `--auth-token-file <path>` (or `VAPOR_BROWSER_SERVE_TOKEN`). The file must be readable only by you (`chmod 600`). `--allow-unauthenticated` overrides this for a network you fully control; anything that can reach the port can then drive every signed-in profile.
+- **Local processes can.** On `127.0.0.1` the daemon trusts processes on this Mac, like any local developer tool. Add `--auth-token-file` to require a token from them as well.
+
 ### 4. Connect your coding agents
 
 ```bash
@@ -143,7 +152,13 @@ Run `vapor-browser serve` on your Mac, then reach it from another Mac, a Linux d
   ```
   Then point your remote MCP client at `http://127.0.0.1:7846/mcp` (Streamable HTTP) or set `VAPOR_BROWSER_URL=http://127.0.0.1:7846`.
 - **Over Tailscale:**
-  Bind the daemon to your Mac's Tailscale IP (`vapor-browser serve --listen <tailscale-ip>:7846`) and point remote MCP clients on any Tailscale-connected Mac, Linux devbox, or cloud VM at `http://<tailscale-ip>:7846/mcp`.
+  Every device on the tailnet can reach that address, so the daemon requires a token there:
+  ```bash
+  mkdir -p ~/.config/vapor-browser
+  (umask 077; openssl rand -hex 24 > ~/.config/vapor-browser/token)
+  vapor-browser serve --listen <tailscale-ip>:7846 --auth-token-file ~/.config/vapor-browser/token
+  ```
+  On the other machine, give MCP clients `http://<tailscale-ip>:7846/mcp` with the header `Authorization: Bearer <token>`, or set `VAPOR_BROWSER_URL` and `VAPOR_BROWSER_TOKEN` for the CLI. Add `--allow-host <name>` to use a MagicDNS name. `vapor-browser service install` takes the same flags. The connection is plain HTTP; Tailscale encrypts it in transit.
 
 ## CLI & MCP Tools
 
@@ -166,7 +181,7 @@ Run `vapor-browser serve` on your Mac, then reach it from another Mac, a Linux d
 | `close` | `browser_close` | Close an open tab and release its resources. | `<tabId>` |
 | `show` | `browser_show_window` | Show or hide the native WebKit window for human sign-in or visual inspection. | `[tabId]`, `--hide` |
 
-Additional CLI utilities: `health`, `profiles`, `login <profile> [--url <url>]`, `service install|uninstall|status`, `serve [--listen <host:port>] [--max-tabs N] [--idle-ttl <dur>]`, `skill`, and `mcp-config`.
+Additional CLI utilities: `health`, `profiles`, `login <profile> [--url <url>]`, `service install|uninstall|status`, `serve [--listen <host:port>] [--max-tabs N] [--idle-ttl <dur>] [--auth-token-file <path>] [--allow-host <names>] [--allow-origin <origins>]`, `skill`, and `mcp-config`.
 
 ## Formal Verification
 

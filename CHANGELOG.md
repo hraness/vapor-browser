@@ -2,6 +2,15 @@
 
 All notable changes to Vapor Browser will be documented in this file.
 
+## 0.4.3
+
+- **Web pages can no longer drive the daemon.** Earlier versions answered every request with `Access-Control-Allow-Origin: *` and checked nothing, so a page open in any browser on the same Mac could call `http://127.0.0.1:7846` and operate signed-in profiles. The daemon now refuses any request that carries an `Origin` header, refuses preflights, sends no CORS headers, and refuses a `Host` it does not listen on (DNS rebinding). The decision is made from the request headers, before any body is read. Update if you run 0.4.1 or earlier.
+- **A daemon other machines can reach needs a token.** `vapor-browser serve --listen <non-loopback>` now refuses to start without `--auth-token-file <path>` (or `VAPOR_BROWSER_SERVE_TOKEN`); pass `--allow-unauthenticated` to opt out. With a token, every route except `GET /health` needs `Authorization: Bearer <token>`. Clients send `VAPOR_BROWSER_TOKEN`. `service install` accepts the same flags. A token file that other users can read is refused. **If your daemon listens on a Tailscale or LAN address, it will not start after this update until you add a token.**
+- **`--allow-host` and `--allow-origin`.** Name extra `Host` values to answer to (a MagicDNS name, for example) and, if you need one, a web origin that may call the daemon. Both default to none; `null` and `*` are refused. A daemon on `0.0.0.0` reached by a LAN address or name needs `--allow-host` for that name.
+- **Stricter HTTP parsing.** Requests with no `Host`, a malformed `Host`, duplicate `Host`/`Origin`/`Authorization` headers, bare line breaks in headers, or more than 64 KB of headers are refused. A request that is not complete within 30 seconds gets a 408.
+- **`vapor-browser profiles` reports refusals.** It now exits non-zero when the daemon refuses the request.
+- **Refused uploads see their answer.** A refused request that is still uploading a body now receives its 401 or 403 instead of a connection reset, and `Expect: 100-continue` is answered as soon as a request is admitted.
+
 ## 0.4.2
 
 - **`profiles` no longer crashes a fresh daemon** — Listing profiles before any tab was open read WebKit's persisted data stores before WebKit had initialized, crashing the daemon. Vapor polls `profiles` for status, so the bundled daemon restarted in a loop.

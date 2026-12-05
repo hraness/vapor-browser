@@ -4,8 +4,8 @@ import Foundation
 
 /// Centralized semantic version for `vapor-browser` core, daemon, CLI, and MCP server.
 public enum VaporBrowserVersion {
-    public static let current = "0.4.2"
-    public static let buildNumber = "8"
+    public static let current = "0.4.3"
+    public static let buildNumber = "9"
 }
 
 // MARK: - Tab Activity & Reaper Policy
@@ -339,7 +339,8 @@ public struct LaunchAgentConfig: Equatable, Sendable {
         listen: String = "127.0.0.1:7846",
         maxTabs: Int = TabReaperPolicy.defaultMaxTabs,
         idleTTL: String = "30m",
-        logPath: String
+        logPath: String,
+        extraArguments: [String] = []
     ) -> String {
         let args = [
             binaryPath,
@@ -350,7 +351,7 @@ public struct LaunchAgentConfig: Equatable, Sendable {
             String(max(1, maxTabs)),
             "--idle-ttl",
             idleTTL,
-        ]
+        ] + extraArguments
         let renderedArgs = args
             .map { "        <string>\(xmlEscape($0))</string>" }
             .joined(separator: "\n")
