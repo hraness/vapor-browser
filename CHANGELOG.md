@@ -2,6 +2,10 @@
 
 All notable changes to Vapor Browser will be documented in this file.
 
+## 0.4.2
+
+- **`profiles` no longer crashes a fresh daemon** — Listing profiles before any tab was open read WebKit's persisted data stores before WebKit had initialized, crashing the daemon. Vapor polls `profiles` for status, so the bundled daemon restarted in a loop.
+
 ## 0.4.1
 
 - **Keep handoff pages open on return** — Choosing **Return to agent** (`⌘↩`) now resolves every pending handoff waiter while keeping the authenticated page window open, transitioning the footer to an inactive **Returned** badge with an explicit **Hide** (`Esc`) action.
