@@ -130,7 +130,7 @@ A request to the daemon can operate a signed-in profile, so the daemon is strict
 
 - **Web pages cannot.** Any request with an `Origin` header is refused before its body is read, preflights are refused, and no CORS headers are sent. A page open in Safari or Chrome on the same Mac cannot operate your profiles. `--allow-origin http://localhost:6274` admits one specific origin if you need a browser-based MCP client.
 - **Rebound hostnames cannot.** The `Host` header must be a loopback name, the `--listen` host, or a name passed with `--allow-host`.
-- **Other machines need a token.** The daemon will not listen on a non-loopback address without `--auth-token-file <path>`.
+- **Other machines need a token.** The daemon will not listen on a non-loopback address without `--auth-token-file <path>` (or `VAPOR_BROWSER_SERVE_TOKEN`). The file must be readable only by you (`chmod 600`). `--allow-unauthenticated` overrides this for a network you fully control; anything that can reach the port can then drive every signed-in profile.
 - **Local processes can.** On `127.0.0.1` the daemon trusts processes on this Mac, like any local developer tool. Add `--auth-token-file` to require a token from them as well.
 
 ### 4. Connect your coding agents

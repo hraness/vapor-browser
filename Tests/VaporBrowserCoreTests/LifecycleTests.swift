@@ -238,6 +238,25 @@ final class LifecycleTests: XCTestCase {
         )
     }
 
+    func testLaunchAgentRenderPlistXMLCarriesExtraArguments() throws {
+        let xml = LaunchAgentConfig.renderPlistXML(
+            binaryPath: "/usr/local/bin/vapor-browser",
+            listen: "100.64.0.7:7846",
+            maxTabs: 16,
+            idleTTL: "30m",
+            logPath: "/tmp/vapor-browser.log",
+            extraArguments: ["--auth-token-file", "/Users/a&b/token", "--allow-host", "mac.tailnet.ts.net"]
+        )
+        let parsed = try PropertyListSerialization.propertyList(from: Data(xml.utf8), options: [], format: nil)
+        let arguments = try XCTUnwrap((parsed as? [String: Any])?["ProgramArguments"] as? [String])
+        XCTAssertEqual(arguments.first, "/usr/local/bin/vapor-browser")
+        XCTAssertEqual(
+            Array(arguments.suffix(4)),
+            ["--auth-token-file", "/Users/a&b/token", "--allow-host", "mac.tailnet.ts.net"]
+        )
+        XCTAssertFalse(arguments.contains("--auth-token"), "The token itself must never be written to the plist.")
+    }
+
     func testLaunchAgentRenderPlistXMLValidityAndEscaping() throws {
         let specialBinary = "/Users/a&b/<vapor>/bin/vapor-browser"
         let specialLog = "/Users/a&b/Logs/vapor's \"browser\".log"

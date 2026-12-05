@@ -147,23 +147,40 @@ final class VaporHttpServer: @unchecked Sendable {
         var head: HTTPRequestHead?
         /// Set once a response has been chosen, so the read deadline and late data are ignored.
         var finished = false
+        /// The read deadline. Cancelled as soon as the request is answered or handed to a route.
+        var deadline: DispatchWorkItem?
+
+        func settle() {
+            finished = true
+            buffer = Data()
+            deadline?.cancel()
+            deadline = nil
+        }
     }
 
     /// How long a client has to deliver a complete request. Responses may take far longer (a
     /// handoff waits for a person); this bounds only the time we hold a half-sent request.
     private static let requestReadTimeout: TimeInterval = 30
 
+    /// How long a refused upload is read and thrown away before the connection is closed. Closing
+    /// while the client is still sending resets the connection, and the client never sees the 401
+    /// or 403 that explains why.
+    private static let refusalDrainTimeout: TimeInterval = 1
+
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
         let state = ConnectionState()
-        queue.asyncAfter(deadline: .now() + Self.requestReadTimeout) { [weak self] in
-            guard let self, !state.finished else { return }
+        // Weak captures: an answered request must not be kept alive until its deadline passes.
+        let deadline = DispatchWorkItem { [weak self, weak state, weak connection] in
+            guard let self, let state, let connection, !state.finished else { return }
             self.finish(
                 state,
                 with: .error(status: 408, reason: "Request Timeout", message: "Request was not completed in time"),
                 on: connection
             )
         }
+        state.deadline = deadline
+        queue.asyncAfter(deadline: .now() + Self.requestReadTimeout, execute: deadline)
         receiveHTTPRequest(on: connection, state: state)
     }
 
@@ -175,7 +192,7 @@ final class VaporHttpServer: @unchecked Sendable {
             }
             if let error {
                 logStderr("HTTP receive error: \(error.localizedDescription)")
-                state.finished = true
+                state.settle()
                 connection.cancel()
                 return
             }
@@ -194,10 +211,22 @@ final class VaporHttpServer: @unchecked Sendable {
                     return
                 case .head(let head):
                     if let refusal = self.refusal(for: head) {
-                        self.finish(state, with: refusal, on: connection)
+                        let unreadBody = !isComplete && Self.expectsMoreBody(after: state.buffer, head: head)
+                        state.settle()
+                        if unreadBody {
+                            self.sendThenDrain(refusal, on: connection)
+                        } else {
+                            self.sendResponse(refusal, on: connection)
+                        }
                         return
                     }
                     state.head = head
+                    if head.headers["expect"]?.lowercased() == "100-continue" {
+                        connection.send(
+                            content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8),
+                            completion: .contentProcessed { _ in }
+                        )
+                    }
                 }
             }
             guard let head = state.head else { return }
@@ -209,9 +238,8 @@ final class VaporHttpServer: @unchecked Sendable {
             case .invalid(let reason):
                 self.finish(state, with: .error(status: 400, reason: "Bad Request", message: reason), on: connection)
             case .complete(let body):
-                state.finished = true
+                state.settle()
                 let request = HTTPRequest(method: head.method, path: head.path, headers: head.headers, body: body)
-                state.buffer = Data()
                 Task {
                     var response = await self.route(request)
                     response.corsOrigin = self.admission.corsOrigin(for: request.headers)
@@ -225,7 +253,7 @@ final class VaporHttpServer: @unchecked Sendable {
         if !isComplete {
             receiveHTTPRequest(on: connection, state: state)
         } else if state.buffer.isEmpty {
-            state.finished = true
+            state.settle()
             connection.cancel()
         } else {
             finish(state, with: .error(status: 400, reason: "Bad Request", message: "Incomplete HTTP request"), on: connection)
@@ -233,9 +261,57 @@ final class VaporHttpServer: @unchecked Sendable {
     }
 
     private func finish(_ state: ConnectionState, with response: HTTPResponse, on connection: NWConnection) {
-        state.finished = true
-        state.buffer = Data()
+        state.settle()
         sendResponse(response, on: connection)
+    }
+
+    /// Whether the client has announced body bytes that have not arrived yet.
+    private static func expectsMoreBody(after buffer: Data, head: HTTPRequestHead) -> Bool {
+        if head.headers["transfer-encoding"] != nil {
+            return true
+        }
+        guard let declared = head.headers["content-length"].flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) else {
+            return false
+        }
+        return declared > buffer.count - head.bodyOffset
+    }
+
+    /// Bounds how long a refused upload is drained. Only touched on `queue`.
+    private final class DrainState: @unchecked Sendable {
+        var timer: DispatchWorkItem?
+        var closed = false
+
+        func close(_ connection: NWConnection) {
+            guard !closed else { return }
+            closed = true
+            timer?.cancel()
+            timer = nil
+            connection.cancel()
+        }
+    }
+
+    /// Sends a refusal, then reads and discards what the client is still uploading for a moment
+    /// before closing. Nothing is buffered.
+    private func sendThenDrain(_ response: HTTPResponse, on connection: NWConnection) {
+        let drain = DrainState()
+        let timer = DispatchWorkItem { [weak connection] in
+            guard let connection else { return }
+            drain.close(connection)
+        }
+        drain.timer = timer
+        queue.asyncAfter(deadline: .now() + Self.refusalDrainTimeout, execute: timer)
+        connection.send(content: response.serialize(), completion: .contentProcessed { _ in })
+        discard(on: connection, drain: drain)
+    }
+
+    private func discard(on connection: NWConnection, drain: DrainState) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] _, _, isComplete, error in
+            guard let self, error == nil, !isComplete, !drain.closed else {
+                drain.close(connection)
+                return
+            }
+            self.discard(on: connection, drain: drain)
+        }
     }
 
     private func sendResponse(_ response: HTTPResponse, on connection: NWConnection) {

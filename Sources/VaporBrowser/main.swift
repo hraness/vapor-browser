@@ -184,6 +184,10 @@ func resolveServeToken(args: [String], environment: [String: String]) -> Result<
         guard let contents = try? String(contentsOfFile: expanded, encoding: .utf8) else {
             return .failure(ServeTokenProblem(message: "Cannot read the token file '\(path)'."))
         }
+        var info = stat()
+        if stat(expanded, &info) == 0, info.st_mode & (S_IRWXG | S_IRWXO) != 0 {
+            return .failure(ServeTokenProblem(message: "The token file '\(path)' can be read by other users. Run: chmod 600 \(path)"))
+        }
         let token = contents.trimmingCharacters(in: .whitespacesAndNewlines)
         guard token.count >= 16 else {
             return .failure(ServeTokenProblem(message: "The token in '\(path)' is empty or shorter than 16 characters."))
